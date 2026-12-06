@@ -47,8 +47,9 @@ No inbound ports are opened, and nothing listens on anything but `127.0.0.1`.
 git clone https://github.com/solersol/foundry.git C:\foundry
 ```
 
-The repository is private, so Git asks you to sign in to GitHub the first
-time (a browser window opens; sign in as the account that owns the repo).
+If the repository is set to private, Git asks you to sign in to GitHub the
+first time (a browser window opens; sign in as the account that owns the
+repo). While it is public, no sign-in is needed.
 If you have the repo as a folder or zip instead, copy it so that
 `C:\foundry\windows\install.ps1` exists.
 

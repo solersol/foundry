@@ -50,7 +50,7 @@ These are yours to supply:
 
 | What | Where it goes | How |
 |------|---------------|-----|
-| GitHub sign-in | `git clone` in [docs/deploy.md](docs/deploy.md) step 2 | the repo (`https://github.com/solersol/foundry`) is private; sign in when Git asks |
+| GitHub sign-in (only if the repo is private) | `git clone` in [docs/deploy.md](docs/deploy.md) step 2 | repo: `https://github.com/solersol/foundry`; sign in if Git asks |
 | SSH key pair | `C:\foundry\keys\vast_key` (+ `.pub` in your Vast account) | `ssh-keygen`, no passphrase (deploy step 3) |
 | A Vast.ai instance | rented in the Vast console | 1x RTX A6000, **on-demand**, >= 260 GB disk, CUDA *devel* image (deploy step 4) |
 | `POD_KEY` | `C:\foundry\.env` **and** the pod's `/workspace/foundry/.env` | random value you generate |
