@@ -1,0 +1,46 @@
+# Foundry LiteLLM config. Used in place by windows\start-litellm.ps1:
+#   litellm --config C:\foundry\windows\config.yaml --host 127.0.0.1 --port 4000
+#
+# Secrets never appear here. "os.environ/NAME" is LiteLLM's syntax for "read
+# this from the environment"; start-litellm.ps1 loads the values from
+# C:\foundry\.env before starting the proxy:
+#   POD_KEY             the API key the llama-servers on the pod require
+#   LITELLM_MASTER_KEY  the one key your tools use against localhost:4000
+#
+# The api_base ports are the local ends of the SSH tunnel (windows\tunnel.ps1).
+# After editing this file, restart the proxy:
+#   Stop-ScheduledTask FoundryLiteLLM; Start-ScheduledTask FoundryLiteLLM
+
+model_list:
+  - model_name: brain            # main coding / agent work
+    litellm_params:
+      model: openai/brain
+      api_base: http://127.0.0.1:8001/v1
+      api_key: os.environ/POD_KEY
+
+  - model_name: vision           # image and screenshot analysis
+    litellm_params:
+      model: openai/vision
+      api_base: http://127.0.0.1:8002/v1
+      api_key: os.environ/POD_KEY
+    model_info:
+      supports_vision: true
+
+  - model_name: fast             # cheap short tasks: naming, summaries, simple edits
+    litellm_params:
+      model: openai/fast
+      api_base: http://127.0.0.1:8003/v1
+      api_key: os.environ/POD_KEY
+
+  # Phase 2: to add the "heavy" model, paste the entry from
+  # heavy\config-heavy.yaml here (same indentation as the entries above).
+
+litellm_settings:
+  drop_params: true              # silently drop request params llama-server does not accept
+  request_timeout: 600           # seconds; long agent turns on a local model are slow
+  telemetry: false
+  fallbacks:
+    - brain: ["vision"]          # if brain errors, retry the request on vision
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

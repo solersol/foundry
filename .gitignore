@@ -1,0 +1,20 @@
+# Secrets and local state: never commit
+.env
+.env.*
+!.env.example
+keys/
+*.pem
+*.key
+id_*
+
+# Created by windows/install.ps1 and the running tasks
+.venv/
+logs/
+
+# Model weights are user-provided and live on the pod, never in git
+*.gguf
+*.safetensors
+
+# Misc
+*.log
+.DS_Store
