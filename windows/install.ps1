@@ -19,13 +19,23 @@
 #      restarted on failure
 #   6. starts both and checks that the proxy answers
 #
+# Optional Telegram bot: when TELEGRAM_BOT_TOKEN is set in .env, it also
+# creates a second venv (C:\foundry\.venv-bot, so the bot's packages can never
+# disturb the proxy), installs telegram\requirements.txt into it, and
+# registers a third task with the same settings:
+#        FoundryBot      -> windows\start-bot.ps1      (telegram\foundry_bot.py)
+# When the token is not set, a FoundryBot task from an earlier run is removed.
+# A problem installing the bot is reported as a warning and never blocks the
+# tunnel or the proxy. See telegram\README.md.
+#
 # Options:
 #   -PromptForPassword   store your Windows password with the tasks (classic
 #                        "Run whether user is logged on or not"). Default is
 #                        the same setting with "Do not store password" (S4U),
 #                        which needs no password. Use this switch only if the
 #                        tasks fail to start at boot on a domain-joined box.
-#   -Upgrade             upgrade litellm to the newest (or pinned) version
+#   -Upgrade             upgrade litellm to the newest (or pinned) version, and the
+#                        Telegram bot's packages if the bot is enabled
 #   -SkipStart           register the tasks but do not start them now
 #
 # This file is plain ASCII on purpose (Windows PowerShell 5.1 compatibility).
@@ -50,6 +60,11 @@ $Tasks   = @(
     @{ Name = 'FoundryLiteLLM'; Script = (Join-Path $PSScriptRoot 'start-litellm.ps1');
        Description = 'Foundry: LiteLLM proxy on http://127.0.0.1:4000/v1 (windows\start-litellm.ps1)' }
 )
+# Optional third task; added to $Tasks further down when the bot is enabled.
+$BotTask = @{ Name = 'FoundryBot'; Script = (Join-Path $PSScriptRoot 'start-bot.ps1');
+              Description = 'Foundry: Telegram control bot, outbound long polling only (windows\start-bot.ps1)' }
+$BotVenv = Join-Path $Root '.venv-bot'
+$BotRequirements = Join-Path $Root 'telegram\requirements.txt'
 
 function Say  { param([string]$m) Write-Host ('[install] ' + $m) }
 function Warn { param([string]$m) Write-Host ('[install] WARNING: ' + $m) -ForegroundColor Yellow }
@@ -126,17 +141,18 @@ function Protect-File {
 }
 
 function Stop-FoundryProcesses {
-    # Stop anything a previous run left behind: the two launcher scripts, the
-    # tunnel's ssh.exe, and the proxy running out of our venv.
+    # Stop anything a previous run left behind: the launcher scripts, the
+    # tunnel's ssh.exe, and whatever runs out of our two venvs (proxy, bot).
     $venvPrefix = ($Venv.TrimEnd('\') + '\').ToLower()
+    $botPrefix  = ($BotVenv.TrimEnd('\') + '\').ToLower()
     foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
         $cl = [string]$p.CommandLine
         $exe = ([string]$p.ExecutablePath).ToLower()
         $kill = $false
         if ($p.ProcessId -eq $PID) { continue }
-        if ($p.Name -eq 'powershell.exe' -and ($cl -like '*windows\tunnel.ps1*' -or $cl -like '*windows\start-litellm.ps1*')) { $kill = $true }
+        if ($p.Name -eq 'powershell.exe' -and ($cl -like '*windows\tunnel.ps1*' -or $cl -like '*windows\start-litellm.ps1*' -or $cl -like '*windows\start-bot.ps1*')) { $kill = $true }
         if ($p.Name -eq 'ssh.exe' -and $cl -like '*8001:127.0.0.1:8001*') { $kill = $true }
-        if ($exe -and $exe.StartsWith($venvPrefix)) { $kill = $true }
+        if ($exe -and ($exe.StartsWith($venvPrefix) -or $exe.StartsWith($botPrefix))) { $kill = $true }
         if ($kill) {
             try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { }
         }
@@ -186,6 +202,24 @@ foreach ($k in @('VAST_SSH_IP', 'VAST_SSH_PORT')) {
     }
 }
 
+# Telegram bot (optional): installed only when TELEGRAM_BOT_TOKEN is set.
+$botEnabled = [bool]$cfg['TELEGRAM_BOT_TOKEN']
+if ($botEnabled) {
+    if ($cfg['TELEGRAM_CHAT_ID'] -and ($cfg['TELEGRAM_CHAT_ID'] -notmatch '^-?[0-9]+$')) {
+        Warn 'TELEGRAM_CHAT_ID in .env is not a number. The bot will answer nobody until it is (telegram\README.md, step 2).'
+    }
+    if (-not $cfg['TELEGRAM_CHAT_ID']) {
+        Warn 'TELEGRAM_CHAT_ID is not set in .env yet. The bot will answer nobody; it logs the id of whoever messages it (telegram\README.md, step 2).'
+    }
+    foreach ($k in @('VAST_ID', 'VAST_API_KEY')) {
+        if (-not $cfg[$k]) { Warn ('{0} is not set in .env. The bot needs it to see and start/stop the instance.' -f $k) }
+    }
+    if (-not (Test-Path -LiteralPath $BotRequirements)) {
+        Warn ('{0} is missing; skipping the Telegram bot.' -f $BotRequirements)
+        $botEnabled = $false
+    }
+}
+
 # Python preflight: plain `python` from PATH, 3.10 or newer.
 $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
 if (-not $pythonCmd) {
@@ -213,6 +247,9 @@ foreach ($t in $Tasks) {
     if (Get-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue
     }
+}
+if (Get-ScheduledTask -TaskName $BotTask.Name -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $BotTask.Name -ErrorAction SilentlyContinue
 }
 Stop-FoundryProcesses
 
@@ -256,6 +293,55 @@ if ($needInstall) {
     Say ('litellm {0} already installed (use -Upgrade to update)' -f $have)
 }
 if (-not (Test-Path -LiteralPath $litellmExe)) { Fail ('litellm.exe missing from {0}\Scripts after install' -f $Venv) }
+
+# ---- 3b. Telegram bot (optional): its own venv ---------------------------------------
+# Separate from .venv on purpose: python-telegram-bot and litellm want
+# different versions of the same HTTP library. Nothing here may stop the
+# install: on any problem, warn and carry on without the bot.
+if ($botEnabled) {
+    $botPy = Join-Path $BotVenv 'Scripts\python.exe'
+    $botVenvOk = $false
+    if (Test-Path -LiteralPath $botPy) {
+        if (Test-PythonVersionOk (Get-PythonVersion $botPy)) { $botVenvOk = $true }
+    }
+    if (-not $botVenvOk) {
+        if (Test-Path -LiteralPath $BotVenv) { Remove-Item -LiteralPath $BotVenv -Recurse -Force }
+        Say ('creating bot venv: python -m venv {0}' -f $BotVenv)
+        & python -m venv $BotVenv
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $botPy)) {
+            Warn 'python -m venv failed for the bot venv; skipping the Telegram bot.'
+            $botEnabled = $false
+        } else {
+            & $botPy -m pip install --quiet --upgrade pip
+        }
+    }
+}
+if ($botEnabled) {
+    $haveBot = Invoke-Quiet { & $botPy -c "from importlib.metadata import version; print(version('python-telegram-bot'))" 2>$null }
+    if ($haveBot) { $haveBot = ([string]($haveBot | Select-Object -Last 1)).Trim() }
+    if (-not $haveBot -or $Upgrade) {
+        Say 'pip install -r telegram\requirements.txt  (Telegram bot)'
+        if ($Upgrade) {
+            & $botPy -m pip install --upgrade -r $BotRequirements
+        } else {
+            & $botPy -m pip install -r $BotRequirements
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Warn 'pip install for the Telegram bot failed (see the output above); skipping the bot.'
+            $botEnabled = $false
+        }
+    } else {
+        Say ('python-telegram-bot {0} already installed (use -Upgrade to update)' -f $haveBot)
+    }
+}
+if ($botEnabled) {
+    $Tasks += ,$BotTask
+} elseif (Get-ScheduledTask -TaskName $BotTask.Name -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $BotTask.Name -Confirm:$false
+    Say 'Telegram bot is not enabled: removed the FoundryBot task'
+} else {
+    Say 'Telegram bot: not installed (optional; set TELEGRAM_BOT_TOKEN in .env, see telegram\README.md)'
+}
 
 # ---- 4. folders and permissions ---------------------------------------------------
 foreach ($d in @($KeysDir, $LogDir)) {
@@ -322,7 +408,7 @@ $plainPassword = $null
 
 # ---- 6. start and verify --------------------------------------------------------------
 if ($SkipStart) {
-    Say 'tasks registered but not started (-SkipStart). Start them with: Start-ScheduledTask FoundryTunnel; Start-ScheduledTask FoundryLiteLLM'
+    Say ('tasks registered but not started (-SkipStart). Start them with: ' + (($Tasks | ForEach-Object { 'Start-ScheduledTask ' + $_.Name }) -join '; '))
     exit 0
 }
 
@@ -370,5 +456,11 @@ if ($tunnelUp) {
 
 Write-Host ''
 Write-Host 'Tools use     : base URL http://localhost:4000/v1 , API key = LITELLM_MASTER_KEY from .env'
-Write-Host 'Task Scheduler: taskschd.msc -> View -> Show Hidden Tasks -> FoundryTunnel, FoundryLiteLLM'
+if ($botEnabled -and $cfg['TELEGRAM_CHAT_ID']) {
+    Write-Host ('Telegram bot  : task FoundryBot started. Send /status to your bot. Log: {0}\bot.log' -f $LogDir)
+} elseif ($botEnabled) {
+    Write-Host 'Telegram bot  : task FoundryBot started, but it answers nobody until TELEGRAM_CHAT_ID is set.'
+    Write-Host ('                Send the bot any message, then find your id:  Select-String "TELEGRAM_CHAT_ID=" {0}\bot.log' -f $LogDir)
+}
+Write-Host ('Task Scheduler: taskschd.msc -> View -> Show Hidden Tasks -> ' + (($Tasks | ForEach-Object { $_.Name }) -join ', '))
 if (-not $up) { exit 1 }

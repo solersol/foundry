@@ -4,11 +4,11 @@
 #
 #   powershell -ExecutionPolicy Bypass -File C:\foundry\windows\uninstall.ps1
 #
-# Removes the two scheduled tasks (FoundryTunnel, FoundryLiteLLM) and stops
-# the tunnel and the proxy.
+# Removes the scheduled tasks (FoundryTunnel, FoundryLiteLLM, and FoundryBot
+# if the Telegram bot was installed) and stops the tunnel, the proxy and the bot.
 #
-# Kept on purpose: .env, keys\, logs\ and the venv. Add switches to remove more:
-#   -RemoveVenv   also delete C:\foundry\.venv
+# Kept on purpose: .env, keys\, logs\ and the venvs. Add switches to remove more:
+#   -RemoveVenv   also delete C:\foundry\.venv and C:\foundry\.venv-bot
 #   -RemoveLogs   also delete C:\foundry\logs
 #
 # It never touches .env or your SSH key, and it does NOT stop the Vast
@@ -26,8 +26,9 @@ $ErrorActionPreference = 'Stop'
 
 $Root   = Split-Path -Parent $PSScriptRoot
 $Venv   = Join-Path $Root '.venv'
+$BotVenv = Join-Path $Root '.venv-bot'
 $LogDir = Join-Path $Root 'logs'
-$TaskNames = @('FoundryTunnel', 'FoundryLiteLLM')
+$TaskNames = @('FoundryTunnel', 'FoundryLiteLLM', 'FoundryBot')
 
 function Say  { param([string]$m) Write-Host ('[uninstall] ' + $m) }
 function Fail { param([string]$m) Write-Host ('[uninstall] ERROR: ' + $m) -ForegroundColor Red; exit 1 }
@@ -50,18 +51,19 @@ foreach ($name in $TaskNames) {
 }
 
 # ---- leftover processes ------------------------------------------------------------
-# The two launcher scripts, the tunnel's ssh.exe, and anything running out of
-# our venv (the proxy).
+# The launcher scripts, the tunnel's ssh.exe, and anything running out of
+# our venvs (the proxy, the Telegram bot).
 $venvPrefix = ($Venv.TrimEnd('\') + '\').ToLower()
+$botPrefix  = ($BotVenv.TrimEnd('\') + '\').ToLower()
 $stopped = 0
 foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
     if ($p.ProcessId -eq $PID) { continue }
     $cl  = [string]$p.CommandLine
     $exe = ([string]$p.ExecutablePath).ToLower()
     $kill = $false
-    if ($p.Name -eq 'powershell.exe' -and ($cl -like '*windows\tunnel.ps1*' -or $cl -like '*windows\start-litellm.ps1*')) { $kill = $true }
+    if ($p.Name -eq 'powershell.exe' -and ($cl -like '*windows\tunnel.ps1*' -or $cl -like '*windows\start-litellm.ps1*' -or $cl -like '*windows\start-bot.ps1*')) { $kill = $true }
     if ($p.Name -eq 'ssh.exe' -and $cl -like '*8001:127.0.0.1:8001*') { $kill = $true }
-    if ($exe -and $exe.StartsWith($venvPrefix)) { $kill = $true }
+    if ($exe -and ($exe.StartsWith($venvPrefix) -or $exe.StartsWith($botPrefix))) { $kill = $true }
     if ($kill) {
         try {
             Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
@@ -73,10 +75,12 @@ Say ('stopped {0} leftover process(es)' -f $stopped)
 
 # ---- optional removals ----------------------------------------------------------------
 if ($RemoveVenv) {
-    if (Test-Path -LiteralPath $Venv) {
-        Start-Sleep -Seconds 2
-        Remove-Item -LiteralPath $Venv -Recurse -Force
-        Say ('deleted {0}' -f $Venv)
+    Start-Sleep -Seconds 2
+    foreach ($v in @($Venv, $BotVenv)) {
+        if (Test-Path -LiteralPath $v) {
+            Remove-Item -LiteralPath $v -Recurse -Force
+            Say ('deleted {0}' -f $v)
+        }
     }
 }
 if ($RemoveLogs) {
@@ -88,5 +92,5 @@ if ($RemoveLogs) {
 
 Write-Host ''
 Say 'done. Kept: .env, keys\ (your SSH key)'
-if (-not $RemoveVenv) { Say 'kept: .venv (use -RemoveVenv to delete it)' }
+if (-not $RemoveVenv) { Say 'kept: .venv and .venv-bot (use -RemoveVenv to delete them)' }
 Say 'The Vast instance was NOT touched. Stop it in the Vast console if you are finished with it.'

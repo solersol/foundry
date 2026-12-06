@@ -9,7 +9,10 @@ id_*
 
 # Created by windows/install.ps1 and the running tasks
 .venv/
+.venv-bot/
 logs/
+__pycache__/
+*.pyc
 
 # Model weights are user-provided and live on the pod, never in git
 *.gguf
