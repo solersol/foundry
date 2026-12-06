@@ -44,11 +44,12 @@ No inbound ports are opened, and nothing listens on anything but `127.0.0.1`.
 **[PowerShell]**
 
 ```powershell
-git clone ${FOUNDRY_REPO_URL} C:\foundry
+git clone https://github.com/solersol/foundry.git C:\foundry
 ```
 
-`${FOUNDRY_REPO_URL}` is wherever you keep this repo (a private Git remote).
-If you have it as a folder or zip instead, copy it so that
+The repository is private, so Git asks you to sign in to GitHub the first
+time (a browser window opens; sign in as the account that owns the repo).
+If you have the repo as a folder or zip instead, copy it so that
 `C:\foundry\windows\install.ps1` exists.
 
 Use exactly `C:\foundry`. The scripts work from wherever they sit, but the
