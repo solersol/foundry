@@ -38,6 +38,7 @@ pod's own `127.0.0.1`, and are reached through an SSH tunnel.
 - [What you must provide](#what-you-must-provide)
 - [Setup](#setup)
 - [Daily usage](#daily-usage)
+- [Telegram bot (optional)](#telegram-bot-optional)
 - [Acceptance tests](#acceptance-tests)
 - [Troubleshooting](#troubleshooting)
 - [Repo layout](#repo-layout)
@@ -58,7 +59,8 @@ These are yours to supply:
 | `VAST_SSH_IP`, `VAST_SSH_PORT` | `C:\foundry\.env` | from the instance's SSH button |
 | **Model files** | on the pod, see below | your own local files |
 | On-start script | the instance's settings in the Vast console | paste from deploy step 13 |
-| `VAST_ID`, `VAST_API_KEY` | `C:\foundry\.env` | optional for phase 1 (only for the Vast CLI / phase 2) |
+| `VAST_ID`, `VAST_API_KEY` | `C:\foundry\.env` | optional for phase 1 (needed by the Telegram bot, the Vast CLI and phase 2) |
+| Optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | `C:\foundry\.env` | only for the Telegram bot; see [telegram/README.md](telegram/README.md) |
 | Phase 2 only: `HEAVY_ID`, `HEAVY_KEY`, `${HEAVY_MODEL_DIR}`, the ~510 GB checkpoint | see [heavy/README.md](heavy/README.md) | when you rent the 4x H200 instance |
 
 ### Provided assets (model files)
@@ -177,6 +179,27 @@ C:\foundry\.venv\Scripts\vastai set api-key <your VAST_API_KEY>
 C:\foundry\.venv\Scripts\vastai start instance <VAST_ID>
 C:\foundry\.venv\Scripts\vastai stop instance <VAST_ID>
 ```
+
+## Telegram bot (optional)
+
+Check on the stack and start or stop the instance from your phone, without
+opening the Vast console. The bot runs on the Windows box as a third hidden
+task (`FoundryBot`), makes outbound connections only (long polling: no
+webhook, no open port), and obeys exactly one chat.
+
+| Command   | What you get |
+|-----------|--------------|
+| `/status` | instance state, and whether the stack answers on `localhost:4000` |
+| `/start`  | starts the instance, then a message when Vast reports it running |
+| `/stop`   | stops the instance, then a confirmation |
+| `/health` | the three model servers, as `pod/healthcheck.sh` reports them |
+| `/help`   | the list above |
+
+It also messages you whenever the instance changes between running and
+stopped by itself (for example when the idle watchdog stops it), and can
+send one cost line per day.
+
+Setup takes five minutes: [telegram/README.md](telegram/README.md).
 
 ## Acceptance tests
 
@@ -345,11 +368,17 @@ foundry/
   lib/
     common.sh               shared helpers for pod/ and heavy/ scripts
   windows/                  runs on the Windows box
-    install.ps1             venv, litellm[proxy], the two scheduled tasks
+    install.ps1             venv, litellm[proxy], the scheduled tasks
     uninstall.ps1           removes the tasks, stops the processes
     tunnel.ps1              ssh -N -L 8001-8003, reconnecting forever
     start-litellm.ps1       activates the venv, runs the LiteLLM proxy
+    start-bot.ps1           runs the Telegram bot (optional)
     config.yaml             LiteLLM model list
+  telegram/                 optional: control bot, runs on the Windows box
+    README.md               setup, commands, security notes
+    foundry_bot.py          the bot (long polling, one authorised chat)
+    requirements.txt        python-telegram-bot
+    tests/                  mock Vast API + mock Telegram; no internet needed
   heavy/                    PHASE 2 (built now, used later)
     README.md               notes for the 4x H200 tier
     start-heavy.sh          vast start + wait-for-healthy + second tunnel
@@ -361,8 +390,8 @@ foundry/
     endpoint.md             generic: any OpenAI-compatible client
 ```
 
-Created at run time and git-ignored: `C:\foundry\.env`, `.venv\`, `keys\`,
-`logs\`.
+Created at run time and git-ignored: `C:\foundry\.env`, `.venv\`,
+`.venv-bot\` (only with the Telegram bot), `keys\`, `logs\`.
 
 ## Design notes
 

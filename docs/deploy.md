@@ -10,6 +10,7 @@ What ends up running:
 |--------------|--------------------------------------------------|---------------------------------|
 | Windows box  | SSH tunnel to the pod (`windows\tunnel.ps1`)      | scheduled task `FoundryTunnel`  |
 | Windows box  | LiteLLM proxy on `http://localhost:4000/v1`       | scheduled task `FoundryLiteLLM` |
+| Windows box  | optional: Telegram control bot (`telegram\foundry_bot.py`) | scheduled task `FoundryBot` |
 | Vast.ai pod  | three llama-servers + idle watchdog (`pod/*.sh`)  | started by the pod's on-start script |
 
 Every command block says where to type it: **[PowerShell]** is a normal
@@ -311,6 +312,13 @@ curl.exe -H "Authorization: Bearer sk-..." http://localhost:4000/v1/models
 Then run the acceptance tests in the main [README](../README.md#acceptance-tests)
 and set up your tools: [tools/cline.md](../tools/cline.md),
 [tools/roo.md](../tools/roo.md), [tools/endpoint.md](../tools/endpoint.md).
+
+### 15. Optional: the Telegram bot
+
+To see the instance state and start/stop it from your phone, follow
+[telegram/README.md](../telegram/README.md). It adds two lines to
+`C:\foundry\.env` and a re-run of `install.ps1`, which then registers a
+third hidden task, `FoundryBot`, next to the two from step 7.
 
 ---
 
