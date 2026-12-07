@@ -6,12 +6,14 @@ stop the Vast instances behind it without opening the Vast console.
 | Command   | What it does |
 |-----------|--------------|
 | `/status` | One line per instance in the pool: name, id, state, price per hour, and a `*` on the active one. Then one line saying whether the stack answers (it calls `http://localhost:4000/v1/models` with your master key). While the active instance runs, it also shows whether each model server answers through the tunnel. |
-| `/start`  | Brings the stack up. Tries the pool members in order until one runs, points the tunnel at it, waits for the model servers, and tells you which member is live. |
-| `/stop`   | Stops the active member, then confirms once it has stopped. |
+| `/start`  | Brings the stack up. Tries the pool members in order until one runs, points the tunnel at it, waits for the model servers, and tells every authorized chat which member is live. Only one `/start` runs at a time. |
+| `/stop`   | Stops the active member, then confirms to every authorized chat once it has stopped. |
 | `/health` | Runs `pod/healthcheck.sh` on the active member over SSH and shows the three servers (brain, vision, fast), the watchdog and GPU memory. |
+| `/who`    | Lists the chats that are allowed to use the bot, so you can check who can control it. |
 | `/help`   | Lists the commands. |
 
-Without being asked, it also:
+Without being asked, it also (to every authorized chat, see
+[More than one person](#more-than-one-person)):
 
 - checks every pool member once a minute and messages you when one changes
   between **running** and **stopped** (for example when the idle watchdog
@@ -30,9 +32,10 @@ one, and how to add them: [docs/pool.md](../docs/pool.md).
 - **Long polling only.** The bot asks Telegram for new messages over an
   outbound HTTPS connection. There is no webhook, no listening port, and
   nothing on the Windows box becomes reachable from the internet.
-- **One chat only.** It obeys the chat whose id is `TELEGRAM_CHAT_ID` and
-  nobody else. Messages from any other chat get no reply at all; the bot
-  only notes the chat id in its log.
+- **Listed chats only.** It obeys the chats whose ids are in
+  `TELEGRAM_CHAT_ID` (one id, or several separated by commas) and nobody
+  else. Messages from any other chat get no reply at all; the bot only
+  notes the chat id in its log. `/who` shows the list it is using.
 - **Secrets stay in `C:\foundry\.env`.** The bot token, the Vast key and the
   master key are read from there and are blanked out of the log and of every
   message the bot sends.
@@ -40,9 +43,9 @@ one, and how to add them: [docs/pool.md](../docs/pool.md).
   running is dropped when it comes back, so a `/start` from hours ago cannot
   start a paid instance after a reboot.
 
-Use your **private chat** with the bot. If you put a group's id in
-`TELEGRAM_CHAT_ID`, every member of that group can start and stop the
-instances.
+Use **private chats** with the bot: one id per person. If you put a group's
+id in `TELEGRAM_CHAT_ID`, every member of that group can start and stop the
+instances, including people added to the group later.
 
 ## Setup
 
@@ -107,6 +110,89 @@ Send `/status` to the bot. You should get an answer within a few seconds.
 > the text `/start`. During setup that is harmless, because the bot ignores
 > everyone until `TELEGRAM_CHAT_ID` is set. From then on, `/start` always
 > means "bring the stack up" and costs money from that moment.
+
+### More than one person
+
+`TELEGRAM_CHAT_ID` can hold several chat ids, separated by commas. Every
+chat in the list has the same rights: all commands, `/start` and `/stop`
+included. There are no read-only chats.
+
+To add someone:
+
+1. They open the bot in Telegram and press **Start**. The bot does not
+   answer them; that is correct. This step is not optional: Telegram only
+   lets a bot write to a chat that has written to it first, so without it
+   that person gets no messages at all.
+2. **[PowerShell]** Read their chat id from the log:
+
+   ```powershell
+   Select-String "ignored a message from chat id" C:\foundry\logs\bot.log | Select-Object -Last 1
+   ```
+
+   Make sure the line is theirs: its time should match the moment they
+   pressed Start. A stranger who finds the bot leaves the same kind of
+   line, and whoever's id you add can start and stop the instances.
+3. **[PowerShell]** Add the id to the line in `C:\foundry\.env`, after a
+   comma:
+
+   ```
+   TELEGRAM_CHAT_ID=123456789,987654321
+   ```
+
+4. **[PowerShell, admin]** Restart the bot:
+
+   ```powershell
+   Stop-ScheduledTask FoundryBot; Start-ScheduledTask FoundryBot
+   ```
+
+5. Either of you sends `/who`:
+
+   ```
+   Authorized chats (2):
+   - 123456789 Sam (this chat)
+   - 987654321 Alex
+   Only these chats can use me; every other chat is ignored. The list is TELEGRAM_CHAT_ID in .env (restart the FoundryBot task after changing it).
+   ```
+
+   The names come from Telegram. A chat marked `has not opened me yet` has
+   skipped step 1 and receives nothing until it does.
+
+To remove someone, delete their id from the line and restart the bot.
+
+How the bot behaves with several chats:
+
+- **The pool is shared.** `/start` and `/stop` do the same thing whichever
+  chat sends them. There is one stack, not one per person.
+- **Answers go to whoever asked.** The replies to `/status`, `/health`,
+  `/who` and `/help` are sent only to the chat that sent the command.
+- **Everything that changes the pool goes to everyone.** The progress of a
+  `/start` or `/stop`, the changes the bot notices by itself, the "no
+  member is running" line and the daily cost line reach every chat. The
+  others are also told who sent the command:
+
+  ```
+  Alex (987654321) sent /start.
+  Starting alpha (12345678). I will message you when the stack is up.
+  ```
+
+- **One `/start` at a time.** A `/start` while another is still in progress
+  starts nothing and is answered with:
+
+  ```
+  Start already in progress, started by Alex (987654321). I will message you when the stack is up.
+  ```
+
+- **`/stop` always wins.** It cancels a `/start` in progress, also one that
+  somebody else sent, and the others are told:
+
+  ```
+  Sam (123456789) sent /stop. The /start from Alex (987654321) was cancelled. Stop requested for alpha (12345678). I will confirm when it has stopped.
+  ```
+
+The only separators in the list are commas (spaces around them are fine).
+An entry that is not a number, for example an `@name` or two ids with a
+space between them, lets nobody in; the bot says so in `bot.log` when it
+starts and keeps obeying the valid ids.
 
 ### Verify the task
 
@@ -203,7 +289,8 @@ No pool member is running now. /start brings one up.
   and follows within seconds. No other line is touched.
 
 `/stop` cancels a `/start` that is still in progress and stops the member it
-was working on.
+was working on. A second `/start` while one is in progress starts nothing;
+the bot answers who started the one that is running.
 
 ## Daily cost line
 
@@ -242,7 +329,7 @@ All in `C:\foundry\.env` (see `.env.example`).
 | Setting                     | Needed | Meaning |
 |-----------------------------|--------|---------|
 | `TELEGRAM_BOT_TOKEN`        | yes    | the token from @BotFather. Not set = the bot is not installed. |
-| `TELEGRAM_CHAT_ID`          | yes    | the only chat the bot obeys (a number). Not set = it answers nobody. |
+| `TELEGRAM_CHAT_ID`          | yes    | the chats the bot obeys: one chat id (a number), or several separated by commas, e.g. `123456789,987654321`. Not set = it answers nobody. |
 | `VAST_API_KEY`              | yes    | your Vast API key (Vast console → Keys) |
 | `VAST_ID`                   | yes    | the active instance. **The bot rewrites this line** when another member takes over. |
 | `VAST_POOL`                 | no     | instance ids in failover order, e.g. `12345678,23456789`. Read again on every use: no restart after editing. |
@@ -297,7 +384,9 @@ enough for the bot. (Provisioning new members needs more: it rents.)
 
 | Symptom | What to do |
 |---------|------------|
-| The bot never answers | Is `TELEGRAM_CHAT_ID` your id? `bot.log` shows `ignored a message from chat id ...` with the id it saw. Is the task running (`Get-ScheduledTask FoundryBot`)? |
+| The bot never answers | Is your id in `TELEGRAM_CHAT_ID`? `bot.log` shows `ignored a message from chat id ...` with the id it saw. Was the bot restarted after the line was changed? Is the task running (`Get-ScheduledTask FoundryBot`)? |
+| One person gets no notifications, the others do | That person has not opened the bot and pressed **Start** (or has blocked it). `/who` marks such a chat with `has not opened me yet`, and `bot.log` has `could not send a Telegram message to chat ...`. |
+| `bot.log`: "TELEGRAM_CHAT_ID has ... not a chat id" | One entry of the list is not a number. Separate ids with commas only; use numeric ids, not `@names`. |
 | `bot.log`: "Telegram rejected TELEGRAM_BOT_TOKEN" | The token in `.env` is wrong or was revoked. Fix it; the bot retries every minute. |
 | `bot.log`: "Telegram not reachable" | No route to `api.telegram.org` from the box (firewall, proxy, no internet). The bot keeps retrying. |
 | "Vast API rejected the key" | `VAST_API_KEY` in `.env` is wrong. |
@@ -324,10 +413,12 @@ against them.
 C:\foundry\.venv-bot\Scripts\python.exe -m unittest discover -s C:\foundry\telegram\tests
 ```
 
-They cover the commands, the one-chat rule, dropped stale commands, failover
-across the pool (including that two members are never up or starting at
-once), the `.env` rewrite, state change messages, the daily line, API and
-network failures, and that no secret reaches the log.
+They cover the commands, the rule that only listed chats are answered (with
+one id and with several), that a second `/start` from another chat starts
+nothing, that notifications reach every chat, dropped stale commands,
+failover across the pool (including that two members are never up or
+starting at once), the `.env` rewrite, state change messages, the daily
+line, API and network failures, and that no secret reaches the log.
 
 What the tests do not prove: they have been run on macOS with Python 3.12,
 not yet on Windows, and never against the real Telegram or Vast services.

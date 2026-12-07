@@ -41,6 +41,7 @@ TOKEN = "123456:TEST-TOKEN-abcdefghijklmnopqrstuvwxyz"
 VAST_KEY = "vast-secret-key-0123456789"
 MASTER_KEY = "sk-master-secret-0123456789"
 ME = 4242          # the authorised chat
+OTHER = 5151       # a second authorised chat (only in the multi-chat tests)
 STRANGER = 9999
 
 A, B, C = "101", "202", "303"      # pool members, in priority order
@@ -83,6 +84,10 @@ class World:
         self.sent: list[dict] = []
         self.telegram_calls: list[str] = []
         self.bad_tokens = 0
+        self.names = {ME: "Tester", OTHER: "Second Person", STRANGER: "Stranger"}
+        self.never_opened: set[int] = set()         # chats Telegram does not know for the bot
+        self.menus: list[int] = []                  # chats that got a command menu
+        self.broken_lookup = False                  # getChat answers with an error
         # Vast
         self.instances: dict[str, dict] = {
             A: make_instance(A, "alpha", 0.45, 11),
@@ -122,12 +127,17 @@ class World:
                      if i["actual_status"] == "running" or i["intended_status"] == "running")
         self.most_wanted = max(self.most_wanted, wanted)
 
-    def push(self, chat_id: int, text: str, edited: bool = False) -> None:
+    def push(self, chat_id: int, text: str, edited: bool = False,
+             sender: tuple[int, str] | None = None) -> None:
+        """A message arrives. sender=(user id, first name) is for group
+        chats; in a private chat the user is the chat."""
+        user_id, first_name = sender or (chat_id, self.names.get(chat_id, "Someone"))
         message = {
             "message_id": 1000 + self.next_update,
             "date": int(time.time()),
-            "chat": {"id": chat_id, "type": "private"},
-            "from": {"id": chat_id, "is_bot": False, "first_name": "Tester"},
+            "chat": ({"id": chat_id, "type": "group", "title": "Ops room"} if chat_id < 0
+                     else {"id": chat_id, "type": "private"}),
+            "from": {"id": user_id, "is_bot": False, "first_name": first_name},
             "text": text,
         }
         if text.startswith("/"):
@@ -138,9 +148,9 @@ class World:
             self.updates.append({"update_id": self.next_update, key: message})
             self.next_update += 1
 
-    def texts(self) -> list[str]:
+    def texts(self, chat: int | None = None) -> list[str]:
         with self.lock:
-            return [m["text"] for m in self.sent]
+            return [m["text"] for m in self.sent if chat is None or m["chat_id"] == chat]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -269,6 +279,26 @@ class Handler(BaseHTTPRequestHandler):
                 if ready or time.time() > deadline:
                     return self._reply(200, {"ok": True, "result": ready})
                 time.sleep(0.02)
+        if call in ("sendMessage", "getChat") and int(params["chat_id"]) in w.never_opened:
+            return self._reply(400, {"ok": False, "error_code": 400,
+                                     "description": "Bad Request: chat not found"})
+        if call == "getChat" and w.broken_lookup:
+            return self._reply(500, {"ok": False, "error_code": 500,
+                                     "description": "Internal Server Error"})
+        if call == "getChat":
+            chat_id = int(params["chat_id"])
+            return self._reply(200, {"ok": True, "result": {
+                "id": chat_id, "type": "private", "first_name": w.names.get(chat_id, "Someone"),
+                "accent_color_id": 0, "max_reaction_count": 11,
+                "accepted_gift_types": {"unlimited_gifts": True, "limited_gifts": True,
+                                        "unique_gifts": True, "premium_subscription": True,
+                                        "gifts_from_channels": True}}})
+        if call == "setMyCommands":
+            scope = params.get("scope")
+            scope = json.loads(scope) if isinstance(scope, str) else (scope or {})
+            with w.lock:
+                w.menus.append(int(scope.get("chat_id", 0)))
+            return self._reply(200, {"ok": True, "result": True})
         if call == "sendMessage":
             with w.lock:
                 w.sent.append({"chat_id": int(params["chat_id"]), "text": params["text"]})
@@ -351,7 +381,8 @@ class EnvFileTests(unittest.TestCase):
                 cfg = fb.Config.load(root)
             finally:
                 os.environ.update(saved)
-        self.assertEqual(cfg.chat_id, -100123)
+        self.assertEqual(cfg.chat_ids, [-100123])
+        self.assertEqual(cfg.chat_id_problem, "")
         self.assertEqual(cfg.vast_id, "5")
         self.assertEqual(cfg.vast_api_key, "")
         self.assertTrue(cfg.daily_cost)
@@ -369,8 +400,41 @@ class EnvFileTests(unittest.TestCase):
                 cfg = fb.Config.load(root)
             finally:
                 os.environ.update(saved)
-        self.assertIsNone(cfg.chat_id, "a non-numeric chat id must not authorise anyone")
-        self.assertTrue(cfg.chat_id_problem)
+        self.assertEqual(cfg.chat_ids, [], "a non-numeric chat id must not authorise anyone")
+        self.assertEqual(cfg.chat_id_problem, "TELEGRAM_CHAT_ID is not a number")
+
+    def test_parse_chat_ids(self) -> None:
+        p = fb.parse_chat_ids
+        self.assertEqual(p("4242"), ([4242], []), "a single id works as it always did")
+        self.assertEqual(p("4242,5151"), ([4242, 5151], []))
+        self.assertEqual(p(" 4242 , -1005151 ,"), ([4242, -1005151], []), "spaces, a group id")
+        self.assertEqual(p("4242,4242"), ([4242], []), "duplicates dropped")
+        self.assertEqual(p("4242,@name"), ([4242], ["@name"]))
+        self.assertEqual(p("4242 5151"), ([], ["4242 5151"]),
+                         "a space is not a separator: it must not create two other ids")
+        self.assertEqual(p("4242;5151"), ([], ["4242;5151"]))
+        self.assertEqual(p("12.5,1e3,+7"), ([], ["12.5", "1e3", "+7"]))
+        self.assertEqual(p(""), ([], []))
+        self.assertEqual(p(None), ([], []))
+
+    def test_chat_id_list_in_env(self) -> None:
+        for line, ids, problem in (
+            ("TELEGRAM_CHAT_ID=4242,5151", [4242, 5151], False),
+            ('TELEGRAM_CHAT_ID="4242, 5151"', [4242, 5151], False),
+            ("TELEGRAM_CHAT_ID=4242", [4242], False),
+            ("TELEGRAM_CHAT_ID=4242,@name", [4242], True),
+            ("TELEGRAM_CHAT_ID=@a,@b", [], True),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / ".env").write_text(f"TELEGRAM_BOT_TOKEN=1:a\n{line}\n")
+                saved = without_foundry_env()
+                try:
+                    cfg = fb.Config.load(root)
+                finally:
+                    os.environ.update(saved)
+            self.assertEqual(cfg.chat_ids, ids, line)
+            self.assertEqual(bool(cfg.chat_id_problem), problem, line)
 
     def test_parse_pool(self) -> None:
         self.assertEqual(fb.parse_pool("101, 202,303"), ["101", "202", "303"])
@@ -535,7 +599,7 @@ class RedactionTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 class BotTestCase(unittest.IsolatedAsyncioTestCase):
-    chat_id: int | None = ME
+    chat_ids: tuple[int, ...] = (ME,)
     daily_cost = False
     initial_state: dict | None = None
     queued_before_start: list[tuple[int, str]] = []
@@ -566,7 +630,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         self.cfg = fb.Config(
             root=root, env_file=root / ".env", log_dir=root / "logs",
             state_file=root / "logs" / "bot-state.json",
-            token=TOKEN, chat_id=self.chat_id, vast_id=self.active, vast_api_key=VAST_KEY,
+            token=TOKEN, chat_ids=list(self.chat_ids), vast_id=self.active, vast_api_key=VAST_KEY,
             vast_api_url=self.base + "/api/v0", master_key=MASTER_KEY, proxy_url=self.base,
             server_urls={r: f"{self.base}/health/{r}" for r, _ in fb.ROLES},
             poll_interval=0.15, wait_interval=0.04, api_gap=0.0,
@@ -651,9 +715,15 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
 class BasicCommandTests(BotTestCase):
     async def test_help(self) -> None:
         reply = await self.ask("/help")
-        for command in ("/status", "/start", "/stop", "/health", "/help"):
+        for command in ("/status", "/start", "/stop", "/health", "/who", "/help"):
             self.assertIn(command, reply)
         self.assertEqual(self.world.sent[0]["chat_id"], ME)
+
+    async def test_who_with_one_chat(self) -> None:
+        reply = await self.ask("/who")
+        self.assertTrue(reply.startswith("Authorized chats (1):\n- 4242 Tester (this chat)\n"), reply)
+        self.assertIn("every other chat is ignored", reply)
+        self.assertNotIn("has not opened me", reply)
 
     async def test_unknown_text(self) -> None:
         self.assertIn("/help", await self.ask("hello"))
@@ -841,7 +911,9 @@ class FailoverTests(BotTestCase):
     async def test_start_twice(self) -> None:
         self.world.health = {"brain": 503, "vision": 503, "fast": 503}
         await self.ask("/start")
-        self.assertIn("Already starting", await self.ask("/start"))
+        self.assertEqual(await self.ask("/start"),
+                         "Start already in progress, started by Tester (4242). "
+                         "I will message you when the stack is up.")
         self.assertEqual(self.world.puts, [(A, "running")])
 
     async def test_servers_come_up_later(self) -> None:
@@ -1068,7 +1140,7 @@ class StaleCommandTests(BotTestCase):
 
 
 class NoChatIdTests(BotTestCase):
-    chat_id = None
+    chat_ids = ()
 
     async def test_setup_mode_answers_nobody_and_logs_the_id(self) -> None:
         self.world.push(ME, "/start")
@@ -1194,6 +1266,221 @@ class RuntimeAccountingTests(BotTestCase):
         counted = self.bot.state["run_seconds"]
         await self.quiet(0.5)
         self.assertEqual(self.bot.state["run_seconds"], counted, "stopped time is not counted")
+
+
+class TwoChatTests(BotTestCase):
+    """TELEGRAM_CHAT_ID with two ids: both control the one shared pool."""
+    chat_ids = (ME, OTHER)
+
+    def got(self, chat: int, fragment: str) -> bool:
+        return any(fragment in t for t in self.world.texts(chat))
+
+    async def both_get(self, fragment: str) -> None:
+        await self.until(lambda: self.got(ME, fragment) and self.got(OTHER, fragment),
+                         f"both chats to get {fragment!r}")
+
+    async def test_both_chats_are_answered_and_nobody_else(self) -> None:
+        for text in ("/start", "/stop", "/status", "/who", "hello"):
+            self.world.push(STRANGER, text)
+        self.assertIn("/status", await self.ask("/help", chat=OTHER))
+        self.assertIn("/status", await self.ask("/help", chat=ME))
+        await self.quiet(0.3)
+        self.assertEqual([m["chat_id"] for m in self.world.sent], [OTHER, ME])
+        self.assertEqual(self.world.puts, [], "a stranger must not start or stop anything")
+        self.assertIn(f"ignored a message from chat id {STRANGER}", self.log_path.read_text())
+
+    async def test_answers_go_only_to_the_chat_that_asked(self) -> None:
+        await self.first_look()
+        for text in ("/status", "/health", "/who", "/help", "hello"):
+            await self.ask(text, chat=OTHER)
+        await self.quiet(0.2)
+        self.assertEqual(len(self.world.sent), 5)
+        self.assertEqual({m["chat_id"] for m in self.world.sent}, {OTHER})
+
+    async def test_who_lists_the_authorized_chats(self) -> None:
+        reply = await self.ask("/who", chat=OTHER)
+        self.assertTrue(reply.startswith(
+            "Authorized chats (2):\n- 4242 Tester\n- 5151 Second Person (this chat)\n"), reply)
+        self.assertNotIn(str(STRANGER), reply)
+        self.assertNotIn("has not opened me", reply)
+
+    async def test_who_marks_a_chat_that_never_opened_the_bot(self) -> None:
+        self.world.never_opened = {OTHER}
+        reply = await self.ask("/who")
+        self.assertIn("- 4242 Tester (this chat)\n- 5151 - has not opened me yet\n", reply)
+        self.assertIn("gets no messages", reply)
+
+    async def test_who_still_answers_when_the_names_cannot_be_looked_up(self) -> None:
+        self.world.broken_lookup = True
+        reply = await self.ask("/who", chat=OTHER)
+        self.assertTrue(reply.startswith("Authorized chats (2):\n- 4242\n- 5151 (this chat)\n"),
+                        reply)
+        self.assertNotIn("has not opened me", reply)
+
+    async def test_command_menu_is_published_for_every_chat(self) -> None:
+        await self.until(lambda: sorted(self.world.menus) == [ME, OTHER], "both command menus")
+
+    async def test_start_is_reported_to_every_chat(self) -> None:
+        self.world.push(OTHER, "/start")
+        await self.both_get("alpha (101) is live")
+        await self.both_get("Starting alpha (101).")
+        self.assertEqual(self.world.texts(ME)[0], "Second Person (5151) sent /start.",
+                         "the other chat is told who started it, first")
+        self.assertFalse(self.got(OTHER, "sent /start"), "the sender is not told what it sent")
+        self.assertEqual(self.world.puts, [(A, "running")])
+        self.assertEqual(self.env()["VAST_ID"], A)
+
+    async def test_start_from_a_second_chat_while_one_is_in_progress(self) -> None:
+        self.world.health = {"brain": 503, "vision": 503, "fast": 503}      # keeps /start busy
+        self.world.push(ME, "/start")
+        await self.both_get("Waiting for the tunnel and the model servers")
+        before = len(self.world.texts(ME))
+        reply = await self.ask("/start", chat=OTHER)
+        self.assertEqual(reply, "Start already in progress, started by Tester (4242). "
+                                "I will message you when the stack is up.")
+        self.assertEqual(self.world.sent[-1]["chat_id"], OTHER)
+        await self.quiet(0.2)
+        self.assertEqual(len(self.world.texts(ME)), before, "the first chat hears nothing of it")
+        self.assertEqual(self.world.puts, [(A, "running")], "nothing was started twice")
+        self.world.health = {"brain": 200, "vision": 200, "fast": 200}
+        await self.both_get("alpha (101) is live")
+        self.assertEqual(self.world.most_wanted, 1)
+
+    async def test_two_starts_at_the_same_moment(self) -> None:
+        self.world.instances[A]["_on_start"] = "stuck"      # so failover is under way too
+        self.world.push(ME, "/start")                       # both arrive back to back
+        self.world.push(OTHER, "/start")
+        await self.until(lambda: self.got(OTHER, "Start already in progress, started by "
+                                                 "Tester (4242)"), "the second /start refused")
+        await self.both_get("beta (202) is live")
+        self.assertEqual(self.world.puts, [(A, "running"), (A, "stopped"), (B, "running")])
+        self.assertEqual(self.world.most_wanted, 1, "never two members up or starting")
+        self.assertEqual(sum("Starting alpha" in t for t in self.world.texts(ME)), 1)
+
+    async def test_start_is_free_again_after_one_finished(self) -> None:
+        self.world.push(ME, "/start")
+        await self.both_get("alpha (101) is live")
+        await self.until(lambda: not self.bot._busy(), "the first /start to finish")
+        self.world.push(OTHER, "/start")
+        await self.both_get("alpha (101) is already running and live")
+        self.assertFalse(self.got(OTHER, "already in progress"))
+        self.assertEqual(self.world.puts, [(A, "running")])
+
+    async def test_status_says_who_started(self) -> None:
+        self.world.health = {"brain": 503, "vision": 503, "fast": 503}
+        self.world.push(ME, "/start")
+        await self.both_get("Waiting for the tunnel")
+        reply = await self.ask("/status", chat=OTHER)
+        self.assertIn("A /start is still in progress (from Tester (4242)).", reply)
+
+    async def test_stop_from_another_chat_cancels_the_start(self) -> None:
+        self.cfg.start_timeout = 0.4
+        for member in (A, B, C):
+            self.world.instances[member]["_on_start"] = "stuck"
+        self.world.push(ME, "/start")
+        await self.both_get("Trying beta (202) next.")      # now in the middle of member B
+        self.cfg.start_timeout = 30.0                       # keep it there
+        self.world.push(OTHER, "/stop")
+        await self.both_get("Stop requested for")
+        mine = next(t for t in self.world.texts(ME) if "Stop requested for" in t)
+        theirs = next(t for t in self.world.texts(OTHER) if "Stop requested for" in t)
+        self.assertTrue(mine.startswith(
+            "Second Person (5151) sent /stop. The /start from Tester (4242) was cancelled. "
+            "Stop requested for "), mine)
+        self.assertTrue(theirs.startswith("Stop requested for "), theirs)
+        self.assertIn("beta (202)", theirs)
+        await self.both_get("has stopped (took")
+        await self.quiet(0.8)
+        self.assertNotIn((C, "running"), self.world.puts, "the cancelled /start must not go on")
+        self.assertEqual(self.world.instances[B]["intended_status"], "stopped")
+        self.assertFalse(self.said("No pool member could be started"))
+
+    async def test_a_cancelled_start_is_reported_even_with_nothing_to_stop(self) -> None:
+        self.world.instances[B]["_fail"] = 500      # /start has to look twice before giving up
+        self.cfg.wait_interval = 3.0                # ... and waits this long in between
+        self.world.push(ME, "/start")
+        await self.until(lambda: self.got(OTHER, "Tester (4242) sent /start."), "start announced")
+        reply = await self.ask("/stop", chat=OTHER)
+        self.assertIn("alpha (101) is already stopped.", reply)
+        await self.until(lambda: self.got(ME, "The /start from Tester (4242) was cancelled."),
+                         "the first chat is told its /start is gone")
+        self.assertEqual(self.world.texts(ME)[-1], "Second Person (5151) sent /stop. "
+                                                   "The /start from Tester (4242) was cancelled.")
+        self.assertEqual(self.world.puts, [])
+        self.assertFalse(self.bot._busy())
+
+    async def test_stop_is_reported_to_every_chat(self) -> None:
+        self.world.run(A)
+        await self.both_get("alpha (101) is now RUNNING")
+        self.assertEqual(await self.ask("/stop", chat=ME),
+                         "Stop requested for alpha (101). I will confirm when it has stopped.")
+        await self.until(lambda: self.got(OTHER, "Tester (4242) sent /stop. Stop requested for "
+                                                 "alpha (101)."), "the other chat is told")
+        await self.both_get("alpha (101) has stopped (took")
+        await self.quiet(0.4)
+        self.assertEqual(len(self.world.texts(ME)), 3)
+        self.assertEqual(len(self.world.texts(OTHER)), 3, "and the monitor does not repeat it")
+
+    async def test_stop_with_nothing_running_tells_only_the_sender(self) -> None:
+        await self.first_look()
+        self.assertIn("alpha (101) is already stopped.", await self.ask("/stop", chat=OTHER))
+        await self.quiet(0.3)
+        self.assertEqual(self.world.texts(ME), [])
+
+    async def test_state_changes_go_to_every_chat(self) -> None:
+        await self.first_look()
+        self.world.run(B)
+        await self.both_get("beta (202) is now RUNNING (was stopped).")
+        self.world.set(B, "exited", "stopped")
+        await self.both_get("beta (202) is now STOPPED (was running).")
+        await self.both_get("No pool member is running now. /start brings one up.")
+        await self.quiet(0.5)
+        self.assertEqual(len(self.world.texts(ME)), 2, "no repeats")
+        self.assertEqual(self.world.texts(ME), self.world.texts(OTHER), "the same to both")
+
+    async def test_a_chat_that_cannot_be_reached_does_not_hold_up_the_others(self) -> None:
+        self.world.never_opened = {OTHER}
+        await self.first_look()
+        self.world.run(A)
+        await self.until(lambda: self.got(ME, "alpha (101) is now RUNNING"), "the announcement")
+        await self.quiet(0.6)
+        self.assertEqual(len(self.world.texts(ME)), 1, "it is not sent again and again")
+        self.assertEqual(self.world.texts(OTHER), [])
+        logged = self.log_path.read_text()
+        self.assertIn(f"could not send a Telegram message to chat {OTHER}", logged)
+        self.assertIn("pressed Start", logged)
+        self.assertIn("/status", await self.ask("/help"), "and the bot carries on")
+
+
+class TwoChatDailyCostTests(BotTestCase):
+    chat_ids = (ME, OTHER)
+    daily_cost = True
+    initial_state = DailyCostTests.initial_state
+
+    async def test_daily_line_goes_to_every_chat_once(self) -> None:
+        await self.until(lambda: len(self.world.sent) == 2, "the daily line, twice")
+        await self.quiet(0.5)
+        self.assertEqual(sorted(m["chat_id"] for m in self.world.sent), [ME, OTHER])
+        self.assertTrue(all(t.startswith("Daily cost: ") for t in self.world.texts()))
+
+
+class GroupChatTests(BotTestCase):
+    """A group id in the list: the people in it are told apart by name."""
+    GROUP = -1007770001
+    chat_ids = (GROUP,)
+
+    async def test_the_lock_names_the_person_and_the_chat(self) -> None:
+        self.world.health = {"brain": 503, "vision": 503, "fast": 503}
+        self.world.push(self.GROUP, "/start", sender=(31, "Alice"))
+        await self.message("Waiting for the tunnel")
+        before = len(self.world.sent)
+        self.world.push(self.GROUP, "/start", sender=(32, "Bob"))
+        await self.until(lambda: len(self.world.sent) > before, "a reply to Bob")
+        self.assertEqual(self.world.texts()[before],
+                         f"Start already in progress, started by Alice ({self.GROUP}). "
+                         "I will message you when the stack is up.")
+        self.assertEqual({m["chat_id"] for m in self.world.sent}, {self.GROUP})
+        self.assertEqual(self.world.puts, [(A, "running")])
 
 
 class VastClientTests(unittest.IsolatedAsyncioTestCase):
@@ -1353,6 +1640,37 @@ class MainTests(unittest.TestCase):
         self.world.push(ME, "/status")
         self.wait(lambda: len(self.world.sent) == 1, "a /status reply")
         self.assertIn("active: beta (202)", self.world.texts()[0])
+
+    def test_two_chat_ids_in_the_env_file(self) -> None:
+        self.write_env(TELEGRAM_CHAT_ID=f'"{ME}, {OTHER}"')     # quoted, with a space
+        self.launch()
+        self.wait(lambda: "bot online" in self.log_text(), "bot online")
+        self.assertIn(f"answering chat ids {ME}, {OTHER} only", self.log_text())
+        self.world.push(STRANGER, "/who")
+        self.world.push(OTHER, "/who")
+        self.wait(lambda: len(self.world.sent) == 1, "a /who reply")
+        self.assertEqual(self.world.sent[0]["chat_id"], OTHER)
+        self.assertTrue(self.world.texts()[0].startswith(
+            f"Authorized chats (2):\n- {ME} Tester\n- {OTHER} Second Person (this chat)\n"))
+        self.world.push(ME, "/start")
+        self.wait(lambda: sum("alpha (101) is live" in t for t in self.world.texts()) == 2,
+                  "both chats told the stack is live")
+        self.assertEqual(self.world.puts, [(A, "running")])
+
+    def test_a_bad_entry_in_the_list_authorizes_nobody_new(self) -> None:
+        self.write_env(TELEGRAM_CHAT_ID=f"{ME},@someone")
+        self.launch()
+        self.wait(lambda: "bot online" in self.log_text(), "bot online")
+        logged = self.log_text()
+        self.assertIn("TELEGRAM_CHAT_ID has 1 entry that is not a chat id (a number): '@someone'",
+                      logged)
+        self.assertIn(f"answering chat id {ME} only", logged)
+        self.world.push(STRANGER, "/who")
+        self.world.push(ME, "/who")
+        self.wait(lambda: len(self.world.sent) == 1, "a /who reply")
+        time.sleep(0.3)
+        self.assertEqual([m["chat_id"] for m in self.world.sent], [ME])
+        self.assertTrue(self.world.texts()[0].startswith("Authorized chats (1):\n- 4242 Tester"))
 
     def test_no_token_exits_with_code_2(self) -> None:
         self.write_env(TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}")
