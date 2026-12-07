@@ -27,11 +27,19 @@ pod's own `127.0.0.1`, and are reached through an SSH tunnel.
   /workspace persists across instance stop/start
 ```
 
-| Model    | Use it for                                          |
-|----------|-----------------------------------------------------|
-| `brain`  | main coding and agent work                          |
-| `vision` | images and screenshots                              |
-| `fast`   | cheap short tasks: naming, summaries, simple edits  |
+| Model    | Use it for                                          | One request can use |
+|----------|-----------------------------------------------------|---------------------|
+| `brain`  | main coding and agent work                          | 262,144 tokens (one slot)       |
+| `vision` | images and screenshots                              | 16,384 tokens (two slots)       |
+| `fast`   | cheap short tasks: naming, summaries, simple edits  | 16,384 tokens (two slots)       |
+
+**In Cline, set the Context Window Size for `brain` to `240000`**: a little
+under the 262,144 limit, so the prompt and the answer fit together. The
+other settings are in [tools/cline.md](tools/cline.md) and
+[tools/roo.md](tools/roo.md). These sizes apply to instances set up by
+`windows\provision.ps1`; `/health` in Telegram (or `pod/healthcheck.sh`)
+shows what a running instance really offers, and
+[tools/endpoint.md](tools/endpoint.md) explains the numbers.
 
 ## Contents
 
@@ -378,7 +386,7 @@ Pass: all four succeed without re-running `bootstrap.sh` or `install.ps1`.
 | Instance stopped "by itself" mid-work | 25 minutes passed without a request. Start it again. To change the limit, set `IDLE_LIMIT=45m` in the pod's `.env` and restart the servers. |
 | Instance did **not** stop when idle | `tail /workspace/logs/watchdog.log`. If it says `paused`, remove `/workspace/DISABLE_WATCHDOG`. If it says `stopping the instance FAILED`, see acceptance test 5. |
 | Instance will not start | While stopped, its GPU can be rented by someone else; it starts once the GPU is free. This is how Vast works; the console shows the state. |
-| Tools report "context exceeded" | One request can use 32,768 tokens (see [tools/endpoint.md](tools/endpoint.md)). Set that as the context window in the tool, or raise it with `BRAIN_NP`. |
+| Tools report "context exceeded" | The tool's context window is set higher than the server accepts. `/health` (or `pod/healthcheck.sh`) shows "tokens per request" for each model; set the tool to that or a little less (Cline on `brain`: `240000`). See [tools/endpoint.md](tools/endpoint.md). |
 
 ## Repo layout
 
@@ -457,9 +465,12 @@ Decisions that go beyond, or resolve an ambiguity in, the original spec.
   watchdog reads).
 - "If CUDA OOM on load: halve -c" is automated per server, down to
   `MIN_CTX` (8192), with a clear message about the resulting context.
-- `-c` is the total across `-np` slots, so one request gets 32,768 tokens
-  with the specified values. The tool docs use that number, and
-  `healthcheck.sh` prints what each server actually reports.
+- `-c` is the total across `-np` slots, so one request gets `-c` divided by
+  `-np`. With the pod scripts' own defaults that is 32,768 for every model.
+  Instances set up by `provision.ps1` get different settings (brain 262,144
+  in one slot; vision and fast 16,384 in each of two slots), and the tool
+  docs use those numbers. `healthcheck.sh` prints what each server actually
+  reports.
 - The CLI installed by `pip install vastai` is called `vastai`;
   `bootstrap.sh` also links it as `vast`, and the scripts accept either.
 - `huggingface_hub` is installed because the spec lists it, but nothing uses

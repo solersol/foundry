@@ -25,7 +25,7 @@ Create these three. Everything not listed stays at its default.
 | Base URL                           | `http://localhost:4000/v1`             |
 | API Key                            | your `LITELLM_MASTER_KEY` (`sk-...`)   |
 | Model                              | `brain`                                |
-| Context Window Size                | `32768`                                |
+| Context Window Size                | `262144`                               |
 | Max Output Tokens                  | `8192`                                 |
 | Image Support                      | off                                    |
 | Computer Use / Browser             | off                                    |
@@ -39,27 +39,34 @@ Create these three. Everything not listed stays at its default.
 
 Same as `foundry-brain`, except:
 
-| Field          | Value     |
-|----------------|-----------|
-| Model          | `vision`  |
-| Image Support  | **on**    |
+| Field               | Value     |
+|---------------------|-----------|
+| Model               | `vision`  |
+| Context Window Size | `16384`   |
+| Max Output Tokens   | `4096`    |
+| Image Support       | **on**    |
 
 ### Profile `foundry-fast`
 
 Same as `foundry-brain`, except:
 
-| Field              | Value   |
-|--------------------|---------|
-| Model              | `fast`  |
-| Max Output Tokens  | `4096`  |
+| Field               | Value   |
+|---------------------|---------|
+| Model               | `fast`  |
+| Context Window Size | `16384` |
+| Max Output Tokens   | `4096`  |
 
 Tip: after saving `foundry-brain`, Roo fills the model list from the proxy,
 so `brain`, `vision` and `fast` appear in the Model dropdown. If the dropdown
 stays empty, type the name by hand; that works too.
 
-> Use **32768** for Context Window Size in all three profiles (see
-> [endpoint.md](endpoint.md) for why). If `pod/healthcheck.sh` shows a
-> different "tokens per request" for a model, use that number in its profile.
+> The three profiles have different Context Window Sizes: **262144** for
+> brain (one slot), **16384** for vision and fast (two slots each); see
+> [endpoint.md](endpoint.md) for why. These are the values on instances set
+> up by `windows\provision.ps1`. If `/health` in Telegram (or
+> `pod/healthcheck.sh`) shows a different "tokens per request" for a model,
+> use that number in its profile. If long tasks on brain end in "context
+> exceeded" errors, lower its value to `240000`.
 
 ## 2. Map modes to profiles
 
@@ -74,6 +81,11 @@ each mode.
 | **Debug**        | `foundry-brain`  | multi-step reasoning over logs and code            |
 | **Orchestrator** | `foundry-brain`  | splits work into subtasks; mistakes here multiply  |
 | **Ask**          | `foundry-fast`   | quick questions and explanations, no edits         |
+
+`fast` has only 16,384 tokens per request, and Roo's own instructions use a
+large part of that, so Ask mode on `foundry-fast` suits short questions. If
+it runs out of room, map **Ask** to `foundry-brain` instead, or see
+"16,384 is small for agent tools" in [endpoint.md](endpoint.md).
 
 Roo also remembers the last profile you used in each mode, so you can
 override the mapping for one task with the profile dropdown under the chat
@@ -112,7 +124,7 @@ Only `vision` can see images. Two ways to use it:
   Then "switch to Vision mode" whenever a screenshot is involved, and hand
   its description to Code mode.
 
-## 4. Recommended Roo options for a 32k window
+## 4. Recommended Roo options
 
 Settings → **Context**:
 
