@@ -253,7 +253,7 @@ service (unlike the A6000 tunnel) and has to be re-opened.
 
 In the tools, add a profile exactly like the others with model `heavy` and
 **Image Support on** (see `tools/roo.md`, `tools/cline.md`). Set its context
-window to what the server reports, not 32768:
+window to what the server reports, not to the values of the other models:
 
 ```bash
 curl -s -H "Authorization: Bearer $HEAVY_KEY" http://127.0.0.1:8010/v1/models

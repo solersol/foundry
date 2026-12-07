@@ -24,22 +24,45 @@ Notes on each:
 
 | Model    | Use it for                                         | Images | Context per request |
 |----------|----------------------------------------------------|--------|---------------------|
-| `brain`  | main coding and agent work                         | no     | 32,768 tokens       |
-| `vision` | screenshots, images, UI mock-ups                   | yes    | 32,768 tokens       |
-| `fast`   | short cheap tasks: names, summaries, simple edits  | no     | 32,768 tokens       |
+| `brain`  | main coding and agent work                         | no     | 262,144 tokens      |
+| `vision` | screenshots, images, UI mock-ups                   | yes    | 16,384 tokens       |
+| `fast`   | short cheap tasks: names, summaries, simple edits  | no     | 16,384 tokens       |
 | `heavy`  | phase 2 only: hardest tasks, text and images       | yes    | see `heavy/README.md` |
 
-**Why 32,768 and not 131,072?** The servers split their total context across
-parallel slots so several requests can run at once: brain has 131,072 ÷ 4
-slots, vision and fast have 65,536 ÷ 2. A single request gets one slot. When
-a tool asks for the model's "context window", the right answer is **32768**.
+**Where these numbers come from.** Each server splits its total context
+across its parallel slots, and a single request gets one slot:
 
-If `pod/healthcheck.sh` shows a smaller "per request" number (that happens
-when a server had to shrink to fit in GPU memory), use that number instead.
+| Model    | Total context | Slots | One request gets |
+|----------|---------------|-------|------------------|
+| `brain`  | 262,144       | 1     | **262,144**      |
+| `vision` | 32,768        | 2     | **16,384**       |
+| `fast`   | 32,768        | 2     | **16,384**       |
 
-If you want a bigger window for `brain` and can live with fewer simultaneous
-requests, set `BRAIN_NP=2` (65,536 per request) or `BRAIN_NP=1` (131,072) in
-the pod's `.env` and restart the servers. It costs no extra GPU memory.
+So `brain` handles one request at a time with a very large window, while
+`vision` and `fast` handle two at once with a small one. When a tool asks
+for a model's "context window", the right answer is the last column.
+
+These are the values on instances set up by `windows\provision.ps1`
+([docs/pool.md](../docs/pool.md)). **Always trust what the pod reports**:
+`/health` in Telegram, or `pod/healthcheck.sh`, prints "tokens per request"
+for each model. It differs from the table in two cases:
+
+- a server had to shrink to fit in GPU memory (it halves its context until
+  the model loads), so the number is smaller;
+- the instance was set up by hand with the default pod settings
+  ([docs/deploy.md](../docs/deploy.md)): then every model has 32,768.
+
+For tools that keep adding to one long conversation, enter a little less
+than the limit for `brain` (the guides use **240000**), so that the prompt
+and the answer fit together.
+
+**16,384 is small for agent tools.** Cline and Roo send their own
+instructions with every request, typically around 10,000 tokens before your
+task starts, more with MCP servers enabled. On `vision` and `fast` that
+leaves room for short tasks only. If you need more, set `VISION_NP=1` or
+`FAST_NP=1` in the pod's `.env` and restart the servers: that model then
+gets 32,768 per request and handles one request at a time. It costs no
+extra GPU memory.
 
 ## Quick tests
 
@@ -113,5 +136,5 @@ What works instead: Cursor is a VS Code fork, so install the **Cline** or
 | Connection refused on port 4000           | The proxy is not running. `Get-ScheduledTask FoundryLiteLLM`, then look at `C:\foundry\logs\litellm.log`. |
 | Models list works, chat fails with a connection error | The pod is stopped (it stops itself after 25 idle minutes) or the tunnel is down. Start the pod; see the main README, "Daily usage". Check `C:\foundry\logs\tunnel.log`. |
 | Very slow first reply after starting      | Models are still loading. Run `pod/healthcheck.sh` on the pod.                |
-| "context" / "exceeds" errors on long tasks | The request outgrew the 32,768-token slot. Start a new task/conversation, or raise the window as described above. |
+| "context" / "exceeds" errors on long tasks | The request outgrew that model's slot (see "Which model for what"). Check that the tool's context window is not set higher than what `/health` reports. On `vision` and `fast`, start a new task or raise the window as described above. |
 | Unknown model                             | Typo in the model name; it must be exactly `brain`, `vision` or `fast`.       |

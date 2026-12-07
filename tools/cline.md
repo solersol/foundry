@@ -27,7 +27,7 @@ Expand **Model Configuration** and set:
 |--------------------------------|------------|-------------------------------------------------------|
 | Supports Images                | off        | `brain` is text-only (see "Images" below)             |
 | Supports browser / Computer Use| off        | needs image input                                     |
-| Context Window Size            | `32768`    | one request gets one slot; see [endpoint.md](endpoint.md) |
+| Context Window Size            | `240000`   | `brain` accepts 262,144 tokens per request; a little less leaves room for the answer. See [endpoint.md](endpoint.md) |
 | Max Output Tokens              | `8192`     | leaves room for the prompt inside the window          |
 | Input Price / Output Price     | `0`        | you pay for GPU hours, not tokens                     |
 | Temperature                    | `0`–`0.2`  | steadier edits and tool calls                         |
@@ -35,10 +35,16 @@ Expand **Model Configuration** and set:
 Click **Done** / **Save**. If your version has a **Verify** button, use it.
 
 > The context window value matters. Cline decides when to trim or summarise
-> the conversation from this number. If it is left at a large default, long
-> tasks will fail with "context exceeded" errors from the server instead of
-> being compacted cleanly. If `pod/healthcheck.sh` shows a different
-> "tokens per request" for brain, enter that number.
+> the conversation from this number. If it is higher than what the server
+> accepts, long tasks fail with "context exceeded" errors instead of being
+> compacted cleanly.
+>
+> `240000` is for instances set up by `windows\provision.ps1`, where `brain`
+> has 262,144 tokens per request. Check `/health` in Telegram (or
+> `pod/healthcheck.sh`): if it shows a smaller "tokens per request" for
+> brain, enter a value about a tenth below that number instead. That happens
+> when the server had to shrink to fit in GPU memory, and on an instance set
+> up by hand with the default pod settings (32,768).
 
 ## Plan mode and Act mode
 
@@ -60,25 +66,31 @@ calls and multi-file edits; switch to it per task rather than as the default.
 
 `brain` cannot see images. For a task that involves a screenshot or mock-up:
 
-1. Change **Model ID** to `vision` and tick **Supports Images**.
+1. Change **Model ID** to `vision`, tick **Supports Images**, and set
+   **Context Window Size** to `16384` and **Max Output Tokens** to `4096`.
 2. Do the image task (attach the screenshot in the chat).
-3. Change back to `brain` and untick **Supports Images**.
+3. Change back to `brain`, untick **Supports Images**, and restore
+   **Context Window Size** `240000` and **Max Output Tokens** `8192`.
 
-Keep Context Window at `32768` for `vision` too.
+`vision` has 16,384 tokens per request, and Cline's own instructions use a
+large part of that. Keep image tasks short: one screenshot, one question. If
+that is too tight, see "16,384 is small for agent tools" in
+[endpoint.md](endpoint.md).
 
-A convenient way to avoid retyping: keep `vision` + Supports Images in the
-**Plan** mode slot and `brain` in the **Act** slot. Then "look at this
-screenshot and plan the change" runs on vision, and pressing Act hands the
-plan to brain.
+A convenient way to avoid retyping: keep `vision` with its settings
+(Supports Images, `16384`, `4096`) in the **Plan** mode slot and `brain` in
+the **Act** slot. Then "look at this screenshot and plan the change" runs on
+vision, and pressing Act hands the plan to brain.
 
-## Recommended Cline options for a 32k window
+## Recommended Cline options
 
 In Cline → Settings → **Features** (names vary by version):
 
 - **Auto Compact / auto-condense**: on. Cline then summarises older turns as
   the window fills instead of failing.
 - **MCP servers**: enable only the ones you need. Every enabled server adds
-  its tool descriptions to every request and eats into the 32k window.
+  its tool descriptions to every request and eats into the window. That
+  hardly matters on `brain` and matters a lot on `vision` and `fast`.
 - **Checkpoints**: fine to leave on; it does not use the model.
 
 For long tasks, prefer "New Task" between unrelated pieces of work. A fresh

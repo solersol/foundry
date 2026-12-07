@@ -185,13 +185,13 @@ FAST_CTX=32768
 BRAIN_EXTRA_ARGS=--rope-scaling yarn --rope-scale 2
 ```
 
-> **This changes the context sizes the tools should use.** With these
-> settings one request can use up to 262,144 tokens on `brain` (one slot),
-> and 16,384 on `vision` and `fast` (32,768 shared by two slots). The tool
-> guides in `tools\` still say 32,768 for all three. Set each tool's context
-> window to what `/health` (or `pod/healthcheck.sh`) reports for that model.
-> If the brain context does not fit in GPU memory, `start-servers.sh`
-> halves it automatically and `/health` shows the smaller number.
+> **These settings decide the context sizes the tools should use.** One
+> request can use up to 262,144 tokens on `brain` (one slot), and 16,384 on
+> `vision` and `fast` (32,768 shared by two slots). The tool guides in
+> `tools\` use these numbers (Cline on `brain`: `240000`). If the brain
+> context does not fit in GPU memory, `start-servers.sh` halves it
+> automatically and `/health` shows the smaller number: set the tool to
+> match what `/health` (or `pod/healthcheck.sh`) reports.
 
 ## Adding a member by hand (every step)
 
