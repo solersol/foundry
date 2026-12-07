@@ -250,7 +250,7 @@ the build once the binary exists.
 
 ### 11. Place your model files
 
-The model weights are yours to provide. Nothing in this repo downloads
+The model weights are yours to provide. Nothing in this setup path downloads
 models. Put them here on the pod:
 
 | Role   | Directory on the pod          | Files                                     |
@@ -319,6 +319,12 @@ To see the instance state and start/stop it from your phone, follow
 [telegram/README.md](../telegram/README.md). It adds two lines to
 `C:\foundry\.env` and a re-run of `install.ps1`, which then registers a
 third hidden task, `FoundryBot`, next to the two from step 7.
+
+### 16. Optional: spare instances (the pool)
+
+A stopped instance can become unstartable when someone else rents its GPU.
+To have spares on other hosts that `/start` fails over to, and to set them
+up with one command, follow [pool.md](pool.md).
 
 ---
 

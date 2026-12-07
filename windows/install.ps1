@@ -211,8 +211,11 @@ if ($botEnabled) {
     if (-not $cfg['TELEGRAM_CHAT_ID']) {
         Warn 'TELEGRAM_CHAT_ID is not set in .env yet. The bot will answer nobody; it logs the id of whoever messages it (telegram\README.md, step 2).'
     }
-    foreach ($k in @('VAST_ID', 'VAST_API_KEY')) {
-        if (-not $cfg[$k]) { Warn ('{0} is not set in .env. The bot needs it to see and start/stop the instance.' -f $k) }
+    if (-not $cfg['VAST_API_KEY']) {
+        Warn 'VAST_API_KEY is not set in .env. The bot needs it to see and start/stop instances.'
+    }
+    if (-not $cfg['VAST_ID'] -and -not $cfg['VAST_POOL']) {
+        Warn 'Neither VAST_ID nor VAST_POOL is set in .env. The bot has no instance to control.'
     }
     if (-not (Test-Path -LiteralPath $BotRequirements)) {
         Warn ('{0} is missing; skipping the Telegram bot.' -f $BotRequirements)

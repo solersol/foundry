@@ -18,6 +18,10 @@ __pycache__/
 *.gguf
 *.safetensors
 
+# Your model list for provisioning (model names stay out of the repo)
+models.txt
+models*.txt
+
 # Misc
 *.log
 .DS_Store

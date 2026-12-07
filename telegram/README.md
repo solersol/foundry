@@ -1,22 +1,29 @@
 # Telegram control bot (optional)
 
 From Telegram on your phone: see whether the stack is alive, and start or
-stop the Vast instance without opening the Vast console.
+stop the Vast instances behind it without opening the Vast console.
 
 | Command   | What it does |
 |-----------|--------------|
-| `/status` | Instance state from Vast, plus one line saying whether the stack answers (it calls `http://localhost:4000/v1/models` with your master key). While the instance runs, it also shows whether each model server answers through the tunnel. |
-| `/start`  | Starts the instance, then messages you when Vast reports it running. |
-| `/stop`   | Stops the instance, then confirms once it has stopped. |
-| `/health` | Runs `pod/healthcheck.sh` on the pod over SSH and shows the three servers (brain, vision, fast), the watchdog and GPU memory. |
+| `/status` | One line per instance in the pool: name, id, state, price per hour, and a `*` on the active one. Then one line saying whether the stack answers (it calls `http://localhost:4000/v1/models` with your master key). While the active instance runs, it also shows whether each model server answers through the tunnel. |
+| `/start`  | Brings the stack up. Tries the pool members in order until one runs, points the tunnel at it, waits for the model servers, and tells you which member is live. |
+| `/stop`   | Stops the active member, then confirms once it has stopped. |
+| `/health` | Runs `pod/healthcheck.sh` on the active member over SSH and shows the three servers (brain, vision, fast), the watchdog and GPU memory. |
 | `/help`   | Lists the commands. |
 
 Without being asked, it also:
 
-- checks the instance every 60 seconds and messages you when it changes
+- checks every pool member once a minute and messages you when one changes
   between **running** and **stopped** (for example when the idle watchdog
   stops it, or when someone starts it in the console);
+- tells you when **no member is running any more**, and warns if two run at
+  once;
 - optionally sends one cost line per day (see [Daily cost line](#daily-cost-line)).
+
+"The pool" is `VAST_POOL` in `.env`: the ids of several interchangeable
+instances. With no `VAST_POOL`, the pool is the single instance `VAST_ID`
+and the bot works the same way with just that one. Why you want more than
+one, and how to add them: [docs/pool.md](../docs/pool.md).
 
 ## How it stays private
 
@@ -35,7 +42,7 @@ Without being asked, it also:
 
 Use your **private chat** with the bot. If you put a group's id in
 `TELEGRAM_CHAT_ID`, every member of that group can start and stop the
-instance.
+instances.
 
 ## Setup
 
@@ -96,10 +103,10 @@ Stop-ScheduledTask FoundryBot; Start-ScheduledTask FoundryBot
 
 Send `/status` to the bot. You should get an answer within a few seconds.
 
-> **`/start` starts the instance.** Telegram's own **Start** button sends
+> **`/start` starts an instance.** Telegram's own **Start** button sends
 > the text `/start`. During setup that is harmless, because the bot ignores
 > everyone until `TELEGRAM_CHAT_ID` is set. From then on, `/start` always
-> means "start the Vast instance" and costs money from that moment.
+> means "bring the stack up" and costs money from that moment.
 
 ### Verify the task
 
@@ -114,42 +121,60 @@ Get-ScheduledTask FoundryBot | Select-Object TaskName, State
 
 ## What the answers look like
 
-`/status` with the pod stopped:
+Names like `alpha` are the labels the instances have in Vast. An instance
+without a label shows as `instance 12345678`.
+
+`/status` with everything stopped:
 
 ```
-Instance 12345678: stopped
-1x RTX A6000, $0.452/h while running
+Pool: 2 members, active: alpha (12345678)
+* alpha (12345678): stopped, $0.452/h
+- beta (23456789): stopped, $0.431/h
 Stack: reachable (proxy lists brain, vision, fast)
 ```
 
-`/status` with the pod running and still loading one model:
+`/status` with the active member running and one model still loading:
 
 ```
-Instance 12345678: running
-1x RTX A6000, $0.452/h while running
+Pool: 2 members, active: alpha (12345678)
+* alpha (12345678): running, $0.452/h
+- beta (23456789): stopped, $0.431/h
 Stack: reachable (proxy lists brain, vision, fast)
 Model servers: brain ok, vision ok, fast loading
 ```
 
-**Read the two lines differently.** "Stack: reachable" is the test of the
-proxy on this box. The proxy lists its models even while the pod is stopped,
-so that line alone does not mean you can work. The "Model servers" line is
-the one that tells you the pod is actually answering.
+**Read the last two lines differently.** "Stack: reachable" is the test of
+the proxy on this box. The proxy lists its models even while every instance
+is stopped, so that line alone does not mean you can work. The "Model
+servers" line is the one that tells you the pod is actually answering.
 
-`/start`:
+`/start` when the first member's GPU is taken:
 
 ```
-Start requested for instance 12345678. I will message you when Vast reports it running.
-Instance 12345678 is running (took 1m 40s). The model servers need a few more minutes to load; /status shows when they answer.
+Starting alpha (12345678). I will message you when the stack is up.
+alpha (12345678) did not start: not running after 5m 00s (state: starting (exited)). Its GPU is probably rented to someone else
+Trying beta (23456789) next.
+beta (23456789) is running (took 6m 10s) and is the active member. Waiting for the tunnel and the model servers.
+beta (23456789) is live (11m 30s after /start): brain ok, vision ok, fast ok. It costs $0.431/h until it stops.
+```
+
+`/start` when nothing can be started:
+
+```
+No pool member could be started:
+- alpha (12345678): stopped - not running after 5m 00s (state: starting (exited)). Its GPU is probably rented to someone else
+- beta (23456789): stopped - start request failed: resources_unavailable
+Nothing is running, so nothing is billed for compute. Try /start again later, or add a member (docs/pool.md).
 ```
 
 `/health`:
 
 ```
+beta (23456789)
 Pod health: 3/3 servers healthy
-brain :8001 ok (32768 tokens per request, 4 slots)
-vision :8002 ok (32768 tokens per request, 2 slots)
-fast :8003 ok (32768 tokens per request, 2 slots)
+brain :8001 ok (262144 tokens per request, 1 slots)
+vision :8002 ok (16384 tokens per request, 2 slots)
+fast :8003 ok (16384 tokens per request, 2 slots)
 watchdog: running (pid 4321) - idle 120s of 1500s
 gpu memory: 41000 MiB, 49140 MiB
 ```
@@ -157,8 +182,28 @@ gpu memory: 41000 MiB, 49140 MiB
 A change the bot noticed by itself:
 
 ```
-Instance 12345678 is now STOPPED (was running). If you did not stop it, the idle watchdog did.
+beta (23456789) is now STOPPED (was running). If you did not stop it, the idle watchdog did.
+No pool member is running now. /start brings one up.
 ```
+
+## What `/start` guarantees
+
+- **It never starts a second member while one is up.** Before starting a
+  member it reads the state of all of them. If one is already running, it
+  uses that one. If one is already starting (for example from the console),
+  it waits for that one.
+- **A failed start is cancelled before the next one is tried.** Otherwise
+  the first member could come up later, next to the second. The bot waits
+  until Vast confirms the cancel.
+- **When in doubt it stops.** If it cannot read a member's state, or cannot
+  confirm a cancel, it starts nothing further and tells you why.
+- **It rewrites three lines of `.env`** when the active member changes:
+  `VAST_ID`, `VAST_SSH_IP` and `VAST_SSH_PORT`, with the address Vast
+  reports. The tunnel task re-reads `.env` before every connection attempt
+  and follows within seconds. No other line is touched.
+
+`/stop` cancels a `/start` that is still in progress and stops the member it
+was working on.
 
 ## Daily cost line
 
@@ -173,18 +218,20 @@ TELEGRAM_DAILY_COST_TIME=09:00
 Once a day at that time (the Windows box's local time) you get:
 
 ```
-Daily cost: instance 12345678 ran about 3.2 h since the last report, roughly $1.45 at $0.452/h. It is stopped now. Vast credit: $23.10 (-1.61 since the last report).
+Daily cost: the pool ran about 3.2 h since the last report, roughly $1.45 at $0.452/h. Nothing is running now. Vast credit: $23.10 (-1.61 since the last report).
 ```
 
 What the numbers are:
 
-- **Running time and its cost** are the bot's own tally: every 60 seconds it
-  notes whether the instance was running, and multiplies by the hourly price
+- **Running time and its cost** are the bot's own tally: once a minute it
+  notes whether a member was running, and multiplies by the hourly price
   Vast reports (`dph_total`). Time while the bot itself was not running is
   not counted.
 - **Vast credit** is your account balance as the Vast API reports it, and the
   change since the previous report. That difference is the real total,
-  including storage while the instance is stopped. A top-up shows as a plus.
+  including the disks of stopped members. A top-up shows as a plus. Compare
+  the figure with the Vast console the first time; the field it comes from
+  could not be confirmed in Vast's documentation.
 - The first day only records a starting point; the first line arrives the
   next day.
 
@@ -196,38 +243,44 @@ All in `C:\foundry\.env` (see `.env.example`).
 |-----------------------------|--------|---------|
 | `TELEGRAM_BOT_TOKEN`        | yes    | the token from @BotFather. Not set = the bot is not installed. |
 | `TELEGRAM_CHAT_ID`          | yes    | the only chat the bot obeys (a number). Not set = it answers nobody. |
-| `VAST_ID`                   | yes    | the instance to watch and control |
 | `VAST_API_KEY`              | yes    | your Vast API key (Vast console → Keys) |
+| `VAST_ID`                   | yes    | the active instance. **The bot rewrites this line** when another member takes over. |
+| `VAST_POOL`                 | no     | instance ids in failover order, e.g. `12345678,23456789`. Read again on every use: no restart after editing. |
+| `VAST_SSH_IP`, `VAST_SSH_PORT` | already there | the tunnel's target. **The bot rewrites these two lines** on `/start`. |
+| `VAST_SSH_KEY`              | already there | used by `/health` |
 | `LITELLM_MASTER_KEY`        | already there | used for the "stack reachable" test |
-| `VAST_SSH_IP`, `VAST_SSH_PORT`, `VAST_SSH_KEY` | already there | used by `/health`; read again on every use |
 | `TELEGRAM_DAILY_COST`       | no     | `1` switches the daily cost line on |
 | `TELEGRAM_DAILY_COST_TIME`  | no     | local time for it, `HH:MM`, default `09:00` |
-| `BOT_POLL_INTERVAL`         | no     | seconds between checks of the instance, default `60` |
-| `BOT_START_TIMEOUT`         | no     | how long `/start` waits for "running", default `600` seconds |
+| `BOT_POLL_INTERVAL`         | no     | seconds between checks of the pool, default `60` |
+| `BOT_START_TIMEOUT`         | no     | how long `/start` waits for one member to run before trying the next, default `300` seconds |
+| `BOT_SERVERS_TIMEOUT`       | no     | how long `/start` then waits for the model servers, default `900` seconds |
 
-The bot reads `.env` when it starts. After changing a value:
-`Stop-ScheduledTask FoundryBot; Start-ScheduledTask FoundryBot`.
+Apart from `VAST_POOL`, the bot reads `.env` when it starts. After changing
+a value: `Stop-ScheduledTask FoundryBot; Start-ScheduledTask FoundryBot`.
 
 The Vast key on this box is your account key. If Vast lets you create a key
 with reduced permissions, one that can only read and start/stop instances is
-enough for the bot.
+enough for the bot. (Provisioning new members needs more: it rents.)
 
 ## Things to know
 
-- **A stopped instance may not start at once.** While it is stopped, its GPU
-  can be rented by someone else. `/start` then reports after 10 minutes that
-  it is still not running. The start request stays active on Vast, so the
-  instance can start later by itself and cost money: send `/stop` to cancel.
-- **The SSH address can change when the instance restarts.** Then the
-  instance is running but "Model servers" shows `no answer` and `/health`
-  fails. The bot cannot fix that from the phone: `VAST_SSH_IP` /
-  `VAST_SSH_PORT` in `C:\foundry\.env` have to be updated on the box
-  ([docs/deploy.md](../docs/deploy.md), "After an instance restart").
-- **Starting the instance is not starting the servers.** The model servers
+- **Failover takes time.** A member whose GPU is taken costs 5 minutes of
+  waiting before the next one is tried, and model loading takes a few
+  minutes after that.
+- **A failed start is cancelled.** A member that could not start is set back
+  to stopped, so it does not come up by itself later and bill you. That also
+  means it will not start on its own when its GPU frees up: send `/start`
+  again.
+- **Starting an instance is not starting the servers.** The model servers
   come up through the instance's On-start Script (deploy step 13) and need a
-  few minutes to load. Watch `/status` or `/health`.
+  few minutes to load. `/start` waits for them and reports when they answer.
+  If they never do, the instance keeps running and billing until you send
+  `/stop`; the bot tells you so.
 - **The watchdog still rules.** A started instance that nobody uses stops
   itself after about 25 idle minutes; the bot tells you when that happens.
+- **`/stop` stops the active member only.** If another member is running too
+  (started in the console), the bot says so and leaves it alone. `/start`
+  makes a running member the active one; then `/stop` stops it.
 - **The bot is separate from the proxy.** It has its own venv
   (`C:\foundry\.venv-bot`) because `python-telegram-bot` and LiteLLM need
   different versions of the same HTTP library. Installing, upgrading or
@@ -240,7 +293,7 @@ enough for the bot.
 | `bot.log`                    | the bot: starts, commands, state changes, problems. Start here. |
 | `bot-launcher.log`           | the launcher script: restarts of the bot |
 | `bot.err.log`                | Python errors from before the bot's own log exists |
-| `bot-state.json`             | last known instance state and the daily tally (safe to delete) |
+| `bot-state.json`             | last known state of each member and the daily tally (safe to delete) |
 
 | Symptom | What to do |
 |---------|------------|
@@ -248,8 +301,9 @@ enough for the bot.
 | `bot.log`: "Telegram rejected TELEGRAM_BOT_TOKEN" | The token in `.env` is wrong or was revoked. Fix it; the bot retries every minute. |
 | `bot.log`: "Telegram not reachable" | No route to `api.telegram.org` from the box (firewall, proxy, no internet). The bot keeps retrying. |
 | "Vast API rejected the key" | `VAST_API_KEY` in `.env` is wrong. |
-| "instance ... not found on this Vast account" | `VAST_ID` is wrong, or the instance was destroyed. |
-| `/health` could not get the pod's healthcheck | The pod is up but SSH failed: see "The SSH address can change" above, and `C:\foundry\logs\tunnel.log`. |
+| A member shows "not found on this Vast account" | Its id in `VAST_POOL` / `VAST_ID` is wrong, or the instance was destroyed. Remove it from `VAST_POOL`. |
+| `/start` stopped with "I will not start a second member" | The bot could not make sure that only one member would run. The message says which member; check it in the Vast console, then send `/start` again. |
+| A member is running but the model servers never answer | `/health` shows the pod's own view. If `/health` fails too, read `C:\foundry\logs\tunnel.log` (see [docs/pool.md](../docs/pool.md), Troubleshooting). |
 | No `FoundryBot` task after `install.ps1` | The installer's output says why (token not set, or a warning that the bot's packages could not be installed). |
 | I sent a command while the box was rebooting and nothing happened | By design: commands sent while the bot is down are dropped. Send it again. |
 
@@ -262,16 +316,18 @@ other two tasks. To retire the bot for good, also send `/deletebot` to
 ## Tests
 
 The tests need no internet, no Vast account and no Telegram account. A local
-server plays Telegram, the Vast API, the proxy and the model servers, and a
-small script stands in for `ssh`; the real bot runs against them.
+server plays Telegram, the Vast API (with three instances), the proxy and
+the model servers, and a small script stands in for `ssh`; the real bot runs
+against them.
 
 ```powershell
 C:\foundry\.venv-bot\Scripts\python.exe -m unittest discover -s C:\foundry\telegram\tests
 ```
 
-They cover the commands, the one-chat rule, dropped stale commands, state
-change messages, the daily line, API and network failures, and that no
-secret reaches the log.
+They cover the commands, the one-chat rule, dropped stale commands, failover
+across the pool (including that two members are never up or starting at
+once), the `.env` rewrite, state change messages, the daily line, API and
+network failures, and that no secret reaches the log.
 
 What the tests do not prove: they have been run on macOS with Python 3.12,
 not yet on Windows, and never against the real Telegram or Vast services.
