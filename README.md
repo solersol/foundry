@@ -39,6 +39,7 @@ pod's own `127.0.0.1`, and are reached through an SSH tunnel.
 - [Setup](#setup)
 - [Daily usage](#daily-usage)
 - [Telegram bot (optional)](#telegram-bot-optional)
+- [Instance pool (optional)](#instance-pool-optional)
 - [Acceptance tests](#acceptance-tests)
 - [Troubleshooting](#troubleshooting)
 - [Repo layout](#repo-layout)
@@ -46,8 +47,9 @@ pod's own `127.0.0.1`, and are reached through an SSH tunnel.
 
 ## What you must provide
 
-Nothing in this repo contains a secret, downloads a model, or rents anything.
-These are yours to supply:
+Nothing in this repo contains a secret or a model name, and nothing is
+rented or downloaded unless you run the one script made for that
+(`windows\provision.ps1`, which asks first). These are yours to supply:
 
 | What | Where it goes | How |
 |------|---------------|-----|
@@ -61,12 +63,16 @@ These are yours to supply:
 | On-start script | the instance's settings in the Vast console | paste from deploy step 13 |
 | `VAST_ID`, `VAST_API_KEY` | `C:\foundry\.env` | optional for phase 1 (needed by the Telegram bot, the Vast CLI and phase 2) |
 | Optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | `C:\foundry\.env` | only for the Telegram bot; see [telegram/README.md](telegram/README.md) |
+| Optional: `VAST_POOL`, and a model list `C:\foundry\models.txt` | `C:\foundry\.env`; the list is its own git-ignored file | only for the instance pool; see [docs/pool.md](docs/pool.md) |
 | Phase 2 only: `HEAVY_ID`, `HEAVY_KEY`, `${HEAVY_MODEL_DIR}`, the ~510 GB checkpoint | see [heavy/README.md](heavy/README.md) | when you rent the 4x H200 instance |
 
 ### Provided assets (model files)
 
-You place these on the pod. The scripts find them by pattern and never
-fetch, replace or substitute a model.
+You place these on the pod. The scripts that run the stack find them by
+pattern and never fetch, replace or substitute a model. (The one exception
+is deliberate: when you provision a spare instance for the pool,
+`pod/fetch-models.sh` downloads exactly the files your own model list names.
+See [docs/pool.md](docs/pool.md).)
 
 | Role   | Directory                     | Expected contents                            |
 |--------|-------------------------------|----------------------------------------------|
@@ -189,17 +195,40 @@ webhook, no open port), and obeys exactly one chat.
 
 | Command   | What you get |
 |-----------|--------------|
-| `/status` | instance state, and whether the stack answers on `localhost:4000` |
-| `/start`  | starts the instance, then a message when Vast reports it running |
-| `/stop`   | stops the instance, then a confirmation |
+| `/status` | every instance (state, price, which one is active), and whether the stack answers on `localhost:4000` |
+| `/start`  | brings the stack up, then a message when the model servers answer |
+| `/stop`   | stops the active instance, then a confirmation |
 | `/health` | the three model servers, as `pod/healthcheck.sh` reports them |
 | `/help`   | the list above |
 
-It also messages you whenever the instance changes between running and
+It also messages you whenever an instance changes between running and
 stopped by itself (for example when the idle watchdog stops it), and can
 send one cost line per day.
 
 Setup takes five minutes: [telegram/README.md](telegram/README.md).
+
+## Instance pool (optional)
+
+A stopped Vast instance keeps its disk but not its GPU: someone else can
+rent it, and then your instance cannot start. The pool is a short list of
+identical, fully set-up instances on different hosts (`VAST_POOL` in
+`.env`). `/start` tries them in order until one runs, points the tunnel at
+it by rewriting `VAST_ID`, `VAST_SSH_IP` and `VAST_SSH_PORT` in `.env`, and
+tells you which one is live. Two members are never started at once.
+
+Adding a member is one command, about an hour, mostly waiting:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\foundry\windows\provision.ps1 -Member beta
+```
+
+It finds an on-demand A6000 on a host none of your members use, asks before
+renting, sets the instance up (scripts, llama.cpp, the models from your own
+git-ignored model list), tests it, stops it, and prints the id to add to
+`VAST_POOL`.
+
+Everything, including the manual version of each step and the checklist for
+destroying an old member: [docs/pool.md](docs/pool.md).
 
 ## Acceptance tests
 
@@ -359,12 +388,14 @@ foundry/
   .env.example              every setting and placeholder, no real values
   docs/
     deploy.md               step-by-step deployment (native Windows + pod)
+    pool.md                 instance pool: failover, adding and destroying members
   pod/                      runs on the Vast instance
     bootstrap.sh            one-time tooling setup; builds llama.cpp with CUDA
     start-servers.sh        starts the watchdog and the 3 llama-servers
     stop-servers.sh         graceful stop
     watchdog.sh             idle-detect, then `vast stop instance`
     healthcheck.sh          checks each /health, reports status
+    fetch-models.sh         downloads the files named in YOUR model list (pool provisioning only)
   lib/
     common.sh               shared helpers for pod/ and heavy/ scripts
   windows/                  runs on the Windows box
@@ -373,10 +404,13 @@ foundry/
     tunnel.ps1              ssh -N -L 8001-8003, reconnecting forever
     start-litellm.ps1       activates the venv, runs the LiteLLM proxy
     start-bot.ps1           runs the Telegram bot (optional)
+    provision.ps1           adds a pool member: rent, set up, test, stop (asks first)
+    provision.py            the work behind provision.ps1 (standard-library Python)
+    tests/                  mock Vast API, ssh and scp; nothing is rented
     config.yaml             LiteLLM model list
   telegram/                 optional: control bot, runs on the Windows box
     README.md               setup, commands, security notes
-    foundry_bot.py          the bot (long polling, one authorised chat)
+    foundry_bot.py          the bot (long polling, one authorised chat, pool failover)
     requirements.txt        python-telegram-bot
     tests/                  mock Vast API + mock Telegram; no internet needed
   heavy/                    PHASE 2 (built now, used later)
@@ -391,7 +425,8 @@ foundry/
 ```
 
 Created at run time and git-ignored: `C:\foundry\.env`, `.venv\`,
-`.venv-bot\` (only with the Telegram bot), `keys\`, `logs\`.
+`.venv-bot\` (only with the Telegram bot), `keys\`, `logs\`, and your
+`models.txt` (only for the pool).
 
 ## Design notes
 

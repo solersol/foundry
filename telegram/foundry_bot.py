@@ -2,16 +2,29 @@
 """Foundry Telegram control bot.
 
 Lets one Telegram chat see whether the stack is alive and start/stop the
-Vast.ai instance:
+Vast.ai instances behind it:
 
-  /status  instance state + whether the stack answers on localhost:4000
-  /start   start the instance, then report when Vast says it is running
-  /stop    stop the instance
+  /status  every pool member (state, price, which one is active) and
+           whether the stack answers on localhost:4000
+  /start   bring the stack up: try the pool members in priority order until
+           one runs, point the tunnel at it, wait for the model servers
+  /stop    stop the active member
   /health  the pod's own healthcheck (three model servers), over SSH
   /help    list of commands
 
-It also polls the instance every 60 seconds and sends a message when it
-changes between running and stopped, and can send one cost line per day.
+The pool is VAST_POOL in .env (instance ids, priority order). A stopped
+instance's GPU can be rented by someone else, so one instance alone can be
+unstartable; with several members /start fails over to the next one.
+Without VAST_POOL the pool is the single instance VAST_ID.
+
+Two members are never started at once: before the bot starts a member it
+checks that no other member is running or about to run, and a start that
+did not succeed is cancelled and confirmed stopped before the next one is
+tried.
+
+It also polls the pool every 60 seconds and messages you when a member
+changes between running and stopped, when no member is running any more,
+and can send one cost line per day.
 
 How it talks to the outside world:
   - Telegram: long polling only (outbound HTTPS). No webhook, no listening
@@ -22,8 +35,13 @@ How it talks to the outside world:
 Only the chat whose id is TELEGRAM_CHAT_ID is answered. Every other chat is
 ignored without a reply.
 
-Settings come from C:\\foundry\\.env (see .env.example). Normally started by
-the "FoundryBot" scheduled task through windows\\start-bot.ps1. By hand:
+Settings come from C:\\foundry\\.env (see .env.example). The bot also WRITES
+three lines of that file when the active member changes: VAST_ID,
+VAST_SSH_IP and VAST_SSH_PORT (windows\\tunnel.ps1 re-reads them before every
+connection attempt). Nothing else in the file is touched.
+
+Normally started by the "FoundryBot" scheduled task through
+windows\\start-bot.ps1. By hand:
 
   C:\\foundry\\.venv-bot\\Scripts\\python.exe C:\\foundry\\telegram\\foundry_bot.py
 
@@ -67,13 +85,14 @@ ROLES = (("brain", 8001), ("vision", 8002), ("fast", 8003))
 
 HELP_TEXT = (
     "Foundry bot\n"
-    "/status - instance state, and whether the stack answers\n"
-    "/start - start the Vast instance; I tell you when it is running\n"
-    "/stop - stop the Vast instance\n"
+    "/status - every pool member, and whether the stack answers\n"
+    "/start - bring the stack up (tries the pool members in order)\n"
+    "/stop - stop the active member\n"
     "/health - the three model servers, as the pod's healthcheck sees them\n"
     "/help - this list\n"
     "\n"
-    "I also message you when the instance starts or stops by itself."
+    "I also message you when a member starts or stops by itself, and when "
+    "no member is running any more."
 )
 
 MAX_MESSAGE = 3900  # Telegram's limit is 4096 characters
@@ -123,6 +142,62 @@ def load_values(env_file: Path) -> dict[str, str]:
     return values
 
 
+def update_env_file(path: Path, updates: dict[str, str]) -> bool:
+    """Set KEY=value lines in an existing .env, leaving every other line,
+    the line endings and the encoding as they are. A key that is missing is
+    appended. Returns True if the file changed.
+
+    The file is rewritten in place (not replaced by a new file) so that it
+    keeps its Windows permissions: install.ps1 restricts .env to the owner,
+    and a freshly created file would lose that.
+    """
+    path = Path(path)
+    for key, value in updates.items():
+        if not _KEY.match(key) or "\n" in value or "\r" in value:
+            raise ValueError(f"refusing to write {key} to {path.name}")
+    raw = path.read_bytes()
+    bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+    text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(newline)
+    seen: set[str] = set()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:]
+        key, sep, _ = stripped.partition("=")
+        key = key.strip()
+        if sep and key in updates:
+            lines[index] = f"{key}={updates[key]}"
+            seen.add(key)
+    missing = [key for key in updates if key not in seen]
+    if missing:
+        while lines and lines[-1] == "":
+            lines.pop()
+        lines.extend(f"{key}={updates[key]}" for key in missing)
+        lines.append("")
+    new_raw = bom + newline.join(lines).encode("utf-8", errors="surrogateescape")
+    if new_raw == raw:
+        return False
+    with open(path, "r+b") as handle:
+        handle.write(new_raw)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+    return True
+
+
+def parse_pool(value: Optional[str]) -> list[str]:
+    """"123, 456,789" -> ["123", "456", "789"]: instance ids, order kept."""
+    ids: list[str] = []
+    for part in re.split(r"[,;\s]+", value or ""):
+        if part.isdigit() and part not in ids:
+            ids.append(part)
+    return ids
+
+
 def _truthy(value: Optional[str]) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -153,7 +228,7 @@ class Config:
     token: str = ""
     chat_id: Optional[int] = None
     chat_id_problem: str = ""
-    vast_id: str = ""
+    vast_id: str = ""               # the ACTIVE member; rewritten on failover
     vast_api_key: str = ""
     vast_api_url: str = "https://cloud.vast.ai/api/v0"
     master_key: str = ""
@@ -161,16 +236,19 @@ class Config:
     server_urls: dict[str, str] = field(
         default_factory=lambda: {r: f"http://127.0.0.1:{p}/health" for r, p in ROLES}
     )
-    poll_interval: float = 60.0
-    wait_interval: float = 10.0
-    start_timeout: float = 600.0
+    poll_interval: float = 60.0     # passive monitoring
+    wait_interval: float = 10.0     # polling while a /start or /stop is in progress
+    api_gap: float = 2.0            # minimum seconds between two Vast API calls
+    start_timeout: float = 300.0    # per member: how long to wait for "running"
     stop_timeout: float = 180.0
+    servers_timeout: float = 900.0  # after "running": tunnel + model load
+    endpoint_wait: float = 60.0     # after "running": wait for the SSH address
     daily_cost: bool = False
     daily_cost_time: tuple[int, int] = (9, 0)
     health_command: str = "bash /workspace/foundry/pod/healthcheck.sh"
     ssh_bin: str = ""
     ssh_timeout: float = 45.0
-    telegram_api_base: str = ""  # tests only; empty = the real Telegram API
+    telegram_api_base: str = ""     # tests only; empty = the real Telegram API
 
     @classmethod
     def load(cls, root: Path) -> "Config":
@@ -187,16 +265,25 @@ class Config:
                 cfg.chat_id = int(chat)
             except ValueError:
                 cfg.chat_id_problem = "TELEGRAM_CHAT_ID is not a number"
-        cfg.vast_id = v.get("VAST_ID", "")
+        vast_id = v.get("VAST_ID", "")
+        cfg.vast_id = vast_id if vast_id.isdigit() else ""
         cfg.vast_api_key = v.get("VAST_API_KEY", "")
         cfg.vast_api_url = (v.get("VAST_API_URL") or cfg.vast_api_url).rstrip("/")
         cfg.master_key = v.get("LITELLM_MASTER_KEY", "")
         cfg.proxy_url = (v.get("FOUNDRY_PROXY_URL") or cfg.proxy_url).rstrip("/")
         cfg.poll_interval = _seconds(v.get("BOT_POLL_INTERVAL"), cfg.poll_interval)
+        cfg.wait_interval = _seconds(v.get("BOT_WAIT_INTERVAL"), cfg.wait_interval)
+        cfg.api_gap = _seconds(v.get("BOT_API_GAP"), cfg.api_gap)
         cfg.start_timeout = _seconds(v.get("BOT_START_TIMEOUT"), cfg.start_timeout)
+        cfg.servers_timeout = _seconds(v.get("BOT_SERVERS_TIMEOUT"), cfg.servers_timeout)
         cfg.daily_cost = _truthy(v.get("TELEGRAM_DAILY_COST"))
         cfg.daily_cost_time = _clock(v.get("TELEGRAM_DAILY_COST_TIME"))
         cfg.ssh_bin = v.get("FOUNDRY_SSH_BIN", "")
+        # Tests only: "brain=http://...,vision=http://...,fast=http://..."
+        for pair in filter(None, v.get("BOT_HEALTH_URLS", "").split(",")):
+            role, _, url = pair.partition("=")
+            if role.strip() in cfg.server_urls and url.strip():
+                cfg.server_urls[role.strip()] = url.strip()
         cfg.telegram_api_base = v.get("TELEGRAM_API_BASE", "").rstrip("/")
         return cfg
 
@@ -256,26 +343,48 @@ def setup_logging(log_dir: Path) -> None:
 # --------------------------------------------------------------------------
 
 class VastError(Exception):
-    """A problem talking to Vast, worded so it can be shown to the user."""
+    """A problem talking to Vast, worded so it can be shown to the user.
+
+    kind: "config", "network", "rate", "auth", "notfound", "http", "refused".
+    """
+
+    def __init__(self, message: str, kind: str = "http"):
+        super().__init__(message)
+        self.kind = kind
 
 
 class Vast:
     def __init__(self, cfg: Config, http: httpx.AsyncClient):
         self.cfg = cfg
         self.http = http
+        self._turn = asyncio.Lock()
+        self._last = 0.0
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        if not self.cfg.vast_id or not self.cfg.vast_api_key:
-            missing = [n for n, val in (("VAST_ID", self.cfg.vast_id),
-                                        ("VAST_API_KEY", self.cfg.vast_api_key)) if not val]
-            raise VastError(" and ".join(missing) + " not set in .env")
+    async def _request(self, method: str, path: str, what: str = "",
+                       **kwargs: Any) -> dict[str, Any]:
+        if not self.cfg.vast_api_key:
+            raise VastError("VAST_API_KEY is not set in .env", "config")
         headers = {"Authorization": f"Bearer {self.cfg.vast_api_key}",
                    "Accept": "application/json"}
-        try:
-            reply = await self.http.request(method, self.cfg.vast_api_url + path,
-                                            headers=headers, timeout=20.0, **kwargs)
-        except httpx.HTTPError as exc:
-            raise VastError(f"Vast API not reachable ({type(exc).__name__})") from None
+        # One call at a time, spaced out: Vast rejects calls that follow each
+        # other too quickly ("API requests too frequent").
+        async with self._turn:
+            for attempt in range(3):
+                pause = self.cfg.api_gap - (time.monotonic() - self._last)
+                if pause > 0:
+                    await asyncio.sleep(pause)
+                try:
+                    reply = await self.http.request(method, self.cfg.vast_api_url + path,
+                                                    headers=headers, timeout=20.0, **kwargs)
+                except httpx.HTTPError as exc:
+                    self._last = time.monotonic()
+                    raise VastError(f"Vast API not reachable ({type(exc).__name__})",
+                                    "network") from None
+                self._last = time.monotonic()
+                if reply.status_code != 429:
+                    break
+                if attempt < 2:
+                    await asyncio.sleep(max(self.cfg.api_gap, 0.01) * 1.5)
         try:
             data = reply.json()
         except ValueError:
@@ -284,39 +393,42 @@ class Vast:
         if isinstance(data, dict):
             detail = str(data.get("msg") or data.get("error") or data.get("detail") or "")
         if reply.status_code == 429:
-            raise VastError("Vast API is rate limiting; try again in a few seconds")
+            raise VastError("Vast API is rate limiting; try again in a few seconds", "rate")
         if reply.status_code in (401, 403):
             raise VastError("Vast API rejected the key (check VAST_API_KEY)"
-                            + (f": {detail}" if detail else ""))
+                            + (f": {detail}" if detail else ""), "auth")
         if reply.status_code == 404:
-            raise VastError(f"instance {self.cfg.vast_id} not found on this Vast account")
+            raise VastError(f"{what or 'it'} was not found on this Vast account", "notfound")
         if reply.status_code >= 400:
             raise VastError(f"Vast API error HTTP {reply.status_code}"
-                            + (f": {detail}" if detail else ""))
+                            + (f": {detail}" if detail else ""), "http")
         if not isinstance(data, dict):
-            raise VastError("Vast API sent an unexpected reply")
+            raise VastError("Vast API sent an unexpected reply", "http")
         return data
 
-    async def instance(self) -> dict[str, Any]:
-        data = await self._request("GET", f"/instances/{self.cfg.vast_id}/",
+    async def instance(self, instance_id: str) -> dict[str, Any]:
+        what = f"instance {instance_id}"
+        data = await self._request("GET", f"/instances/{instance_id}/", what,
                                    params={"owner": "me"})
         inst = data.get("instances")
         if isinstance(inst, list):
             inst = inst[0] if inst else None
         if not isinstance(inst, dict):
-            raise VastError(f"instance {self.cfg.vast_id} not found on this Vast account")
+            raise VastError(f"{what} was not found on this Vast account", "notfound")
         return inst
 
-    async def set_state(self, state: str) -> None:
+    async def set_state(self, instance_id: str, state: str) -> None:
         """state is "running" or "stopped" (the same call `vastai start/stop
         instance` makes)."""
-        data = await self._request("PUT", f"/instances/{self.cfg.vast_id}/",
-                                   json={"state": state})
+        data = await self._request("PUT", f"/instances/{instance_id}/",
+                                   f"instance {instance_id}", json={"state": state})
         if data.get("success") is False:
-            raise VastError(str(data.get("msg") or data.get("error") or "Vast refused the request"))
+            raise VastError(str(data.get("msg") or data.get("error")
+                                or "Vast refused the request"), "refused")
 
     async def credit(self) -> Optional[float]:
-        data = await self._request("GET", "/users/current/", params={"owner": "me"})
+        data = await self._request("GET", "/users/current/", "the account",
+                                   params={"owner": "me"})
         for key in ("credit", "balance"):
             value = data.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -324,11 +436,14 @@ class Vast:
         return None
 
 
+def _status(inst: dict[str, Any], key: str) -> str:
+    return str(inst.get(key) or "").lower()
+
+
 def stable_state(inst: dict[str, Any]) -> Optional[str]:
     """"running", "stopped" or "offline" once the instance has settled; None
     while it is on its way somewhere (loading, scheduling, stopping...)."""
-    actual = str(inst.get("actual_status") or "").lower()
-    intended = str(inst.get("intended_status") or "").lower()
+    actual, intended = _status(inst, "actual_status"), _status(inst, "intended_status")
     if actual == "running":
         return None if intended == "stopped" else "running"
     if actual in ("exited", "stopped"):
@@ -339,8 +454,7 @@ def stable_state(inst: dict[str, Any]) -> Optional[str]:
 
 
 def describe_state(inst: dict[str, Any]) -> str:
-    actual = str(inst.get("actual_status") or "").lower()
-    intended = str(inst.get("intended_status") or "").lower()
+    actual, intended = _status(inst, "actual_status"), _status(inst, "intended_status")
     state = stable_state(inst)
     if state == "offline":
         return "offline (the host machine is not reachable)"
@@ -353,16 +467,81 @@ def describe_state(inst: dict[str, Any]) -> str:
     return actual or "unknown"
 
 
-def describe_hardware(inst: dict[str, Any]) -> str:
-    parts = []
-    gpu = inst.get("gpu_name")
-    if gpu:
-        count = inst.get("num_gpus")
-        parts.append(f"{count}x {gpu}" if isinstance(count, int) and count > 0 else str(gpu))
-    rate = inst.get("dph_total")
-    if isinstance(rate, (int, float)):
-        parts.append(f"${rate:.3f}/h while running")
-    return ", ".join(parts)
+_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]*$")
+
+
+def ssh_endpoint(inst: dict[str, Any]) -> Optional[tuple[str, int, bool]]:
+    """(host, port, direct) the way `vastai ssh-url` works it out: the
+    direct port mapping when the instance has one, else Vast's SSH proxy."""
+    ports = inst.get("ports")
+    mapping = ports.get("22/tcp") if isinstance(ports, dict) else None
+    try:
+        if mapping:
+            host, port, direct = inst["public_ipaddr"], int(mapping[0]["HostPort"]), True
+        else:
+            host, port, direct = inst["ssh_host"], int(inst["ssh_port"]), False
+            if "jupyter" in str(inst.get("image_runtype") or ""):
+                port += 1
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    host = str(host or "").strip()
+    if not _HOST.match(host) or not 0 < port < 65536:
+        return None
+    return host, port, direct
+
+
+def expects_direct_ssh(inst: dict[str, Any]) -> bool:
+    return "direc" in str(inst.get("image_runtype") or "")
+
+
+@dataclass
+class Member:
+    """One pool member as last read from Vast (or the reason it could not be)."""
+    id: str
+    inst: Optional[dict[str, Any]] = None
+    error: Optional[VastError] = None
+    label: str = ""
+
+    @property
+    def name(self) -> str:
+        return f"{self.label} ({self.id})" if self.label else f"instance {self.id}"
+
+    @property
+    def missing(self) -> bool:
+        return self.error is not None and self.error.kind == "notfound"
+
+    @property
+    def state(self) -> Optional[str]:
+        return stable_state(self.inst) if self.inst is not None else None
+
+    @property
+    def actual(self) -> str:
+        return _status(self.inst, "actual_status") if self.inst is not None else ""
+
+    @property
+    def intended(self) -> str:
+        return _status(self.inst, "intended_status") if self.inst is not None else ""
+
+    @property
+    def rate(self) -> Optional[float]:
+        value = self.inst.get("dph_total") if self.inst is not None else None
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def describe(self) -> str:
+        if self.inst is not None:
+            return describe_state(self.inst)
+        if self.missing:
+            return "not found on this Vast account"
+        return f"unknown ({self.error})"
+
+    def note(self) -> str:
+        """Vast's own status message, when it says something useful."""
+        text = str(self.inst.get("status_msg") or "").strip() if self.inst is not None else ""
+        return " ".join(text.split())[:160]
+
+
+class Abort(Exception):
+    """A /start that must stop here; the text is shown to the user."""
 
 
 # --------------------------------------------------------------------------
@@ -452,6 +631,10 @@ def fmt_hours(seconds: float) -> str:
     return f"about {seconds / 3600:.1f} h"
 
 
+def fmt_rate(rate: Optional[float]) -> str:
+    return f"${rate:.3f}/h" if rate is not None else "price unknown"
+
+
 # --------------------------------------------------------------------------
 # The bot
 # --------------------------------------------------------------------------
@@ -463,8 +646,12 @@ class FoundryBot:
         self.vast: Optional[Vast] = None
         self.app: Optional[Application] = None
         self.state: dict[str, Any] = self._load_state()
-        self.waiting_for: Optional[str] = None      # state a /start or /stop is waiting for
-        self.waiter: Optional[asyncio.Task] = None
+        self.labels: dict[str, str] = dict(self.state.get("labels") or {})
+        # A /start or /stop still at work in the background. While one is,
+        # the passive monitor stays silent: the operation reports for itself.
+        self.op: Optional[asyncio.Task] = None
+        self.op_kind = ""
+        self.op_target: Optional[str] = None    # member a /start is working on
         self._control = asyncio.Lock()
         self._ignored_seen: dict[int, float] = {}
         self._poll_error_at = 0.0
@@ -474,13 +661,19 @@ class FoundryBot:
     def _load_state(self) -> dict[str, Any]:
         try:
             data = json.loads(self.cfg.state_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
         except (OSError, ValueError):
-            pass
-        return {}
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        if not isinstance(data.get("members"), dict):
+            data["members"] = {}
+        old = data.pop("announced", None)       # state file from before the pool
+        if old and self.cfg.vast_id and self.cfg.vast_id not in data["members"]:
+            data["members"][self.cfg.vast_id] = old
+        return data
 
     def _save_state(self) -> None:
+        self.state["labels"] = self.labels
         try:
             self.cfg.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.cfg.state_file.with_suffix(".tmp")
@@ -488,6 +681,77 @@ class FoundryBot:
             os.replace(tmp, self.cfg.state_file)
         except OSError as exc:
             log.warning("could not save %s: %s", self.cfg.state_file, exc)
+
+    @property
+    def known(self) -> dict[str, str]:
+        """Last announced state per member id."""
+        return self.state.setdefault("members", {})
+
+    # ---- the pool --------------------------------------------------------------
+
+    def pool_ids(self) -> list[str]:
+        """Member ids in failover order. VAST_POOL is read from .env on every
+        use, so adding a member needs no restart. The active instance always
+        counts as a member, even if it is missing from the list."""
+        ids = parse_pool(load_values(self.cfg.env_file).get("VAST_POOL"))
+        if self.cfg.vast_id and self.cfg.vast_id not in ids:
+            ids.append(self.cfg.vast_id)
+        return ids
+
+    def name(self, member_id: str) -> str:
+        label = self.labels.get(member_id, "")
+        return f"{label} ({member_id})" if label else f"instance {member_id}"
+
+    async def read_member(self, member_id: str) -> Member:
+        try:
+            inst = await self.vast.instance(member_id)
+        except VastError as exc:
+            return Member(member_id, error=exc, label=self.labels.get(member_id, ""))
+        label = " ".join(str(inst.get("label") or "").split())[:40]
+        if label:
+            self.labels[member_id] = label
+        else:
+            self.labels.pop(member_id, None)
+        return Member(member_id, inst=inst, label=label)
+
+    async def snapshot(self, ids: Optional[list[str]] = None) -> list[Member]:
+        return [await self.read_member(i) for i in (self.pool_ids() if ids is None else ids)]
+
+    async def snapshot_strict(self, ids: list[str]) -> list[Member]:
+        """A snapshot in which every member's state is known. A member that
+        no longer exists counts as known (it cannot be running). Anything
+        else unreadable aborts: starting a member while another one's state
+        is unknown could end with two running."""
+        members = await self.snapshot(ids)
+        unclear = [m for m in members if m.inst is None and not m.missing]
+        if unclear:
+            await asyncio.sleep(self.cfg.wait_interval)
+            again = {m.id: m for m in await self.snapshot([m.id for m in unclear])}
+            members = [again.get(m.id, m) for m in members]
+            unclear = [m for m in members if m.inst is None and not m.missing]
+        if unclear:
+            raise Abort("I cannot read the state of " + ", ".join(m.name for m in unclear)
+                        + f" ({unclear[0].error}), and I will not start a member while "
+                        "another one might be running. Nothing was started. Try /start again.")
+        return members
+
+    def activate(self, member: Member) -> tuple[bool, str]:
+        """Make this member the active one: write its id and SSH address to
+        .env (the tunnel picks them up within seconds). Returns (changed,
+        problem)."""
+        endpoint = ssh_endpoint(member.inst or {})
+        if endpoint is None:
+            return False, "Vast reports no SSH address for it"
+        host, port, _ = endpoint
+        try:
+            changed = update_env_file(self.cfg.env_file, {
+                "VAST_ID": member.id, "VAST_SSH_IP": host, "VAST_SSH_PORT": str(port)})
+        except (OSError, ValueError) as exc:
+            return False, f"could not update .env ({exc})"
+        self.cfg.vast_id = member.id
+        if changed:
+            log.info("active member is now %s; tunnel address %s port %s", member.name, host, port)
+        return changed, ""
 
     # ---- Telegram plumbing ---------------------------------------------------
 
@@ -578,20 +842,25 @@ class FoundryBot:
             models = []
         return True, "proxy lists " + (", ".join(models) if models else "no models")
 
-    async def check_servers(self) -> str:
+    async def server_states(self) -> dict[str, str]:
         """/health of each model server through the tunnel (no key needed)."""
-        async def one(role: str, url: str) -> str:
+        async def one(url: str) -> str:
             try:
                 reply = await self.http.get(url, timeout=5.0)
             except httpx.HTTPError:
-                return f"{role} no answer"
+                return "no answer"
             if reply.status_code == 200:
-                return f"{role} ok"
+                return "ok"
             if reply.status_code == 503:
-                return f"{role} loading"
-            return f"{role} HTTP {reply.status_code}"
-        results = await asyncio.gather(*(one(r, u) for r, u in self.cfg.server_urls.items()))
-        return ", ".join(results)
+                return "loading"
+            return f"HTTP {reply.status_code}"
+        roles = list(self.cfg.server_urls)
+        results = await asyncio.gather(*(one(self.cfg.server_urls[r]) for r in roles))
+        return dict(zip(roles, results))
+
+    @staticmethod
+    def servers_text(states: dict[str, str]) -> str:
+        return ", ".join(f"{role} {state}" for role, state in states.items())
 
     # ---- commands ---------------------------------------------------------------
 
@@ -609,135 +878,395 @@ class FoundryBot:
             log.exception("/%s failed", name)
             await self.send(f"/{name} failed: {type(exc).__name__}. Details are in bot.log.")
 
+    def _busy(self, kind: str = "") -> bool:
+        return (self.op is not None and not self.op.done()
+                and (not kind or self.op_kind == kind))
+
+    def _cancel_op(self) -> None:
+        if self.op is not None and not self.op.done():
+            self.op.cancel()
+        self.op, self.op_kind, self.op_target = None, "", None
+
+    def _begin_op(self, kind: str, coro) -> None:
+        self.op_kind = kind
+        self.op = asyncio.create_task(self._run_op(kind, coro))
+
+    async def _run_op(self, kind: str, coro) -> None:
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Abort as exc:
+            log.warning("/%s stopped: %s", kind, exc)
+            await self.send(str(exc))
+        except VastError as exc:
+            log.warning("/%s: %s", kind, exc)
+            await self.send(f"/{kind} failed: {exc}")
+        except Exception as exc:
+            log.exception("/%s failed", kind)
+            await self.send(f"/{kind} failed: {type(exc).__name__}. Details are in bot.log.")
+        finally:
+            if self.op is asyncio.current_task():
+                self.op, self.op_kind, self.op_target = None, "", None
+
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self.send(HELP_TEXT)
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         async def work() -> None:
+            ids = self.pool_ids()
             lines = []
-            running = False
-            try:
-                inst = await self.vast.instance()
-                running = stable_state(inst) == "running"
-                lines.append(f"Instance {self.cfg.vast_id}: {describe_state(inst)}")
-                hardware = describe_hardware(inst)
-                if hardware:
-                    lines.append(hardware)
-                note = str(inst.get("status_msg") or "").strip()
-                if note and not running:
-                    lines.append("Vast says: " + note[:200])
-            except VastError as exc:
-                lines.append(f"Instance: unknown ({exc})")
+            active_running = False
+            if not ids:
+                lines.append("Pool: empty (set VAST_POOL or VAST_ID in .env)")
+            else:
+                members = await self.snapshot(ids)
+                active = self.cfg.vast_id
+                head = f"Pool: {len(members)} member" + ("" if len(members) == 1 else "s")
+                head += f", active: {self.name(active)}" if active else ", no active member yet"
+                lines.append(head)
+                for m in members:
+                    mark = "* " if m.id == active else "- "
+                    row = f"{mark}{m.name}: {m.describe()}"
+                    if m.inst is not None:
+                        row += f", {fmt_rate(m.rate)}"
+                        if m.state != "running" and m.note() and m.intended == "running":
+                            row += f" [{m.note()}]"
+                    lines.append(row)
+                    if m.id == active and m.state == "running":
+                        active_running = True
+                running = [m for m in members if m.state == "running"]
+                if len(running) > 1:
+                    lines.append("WARNING: " + str(len(running)) + " members are running at once.")
+                elif running and not active_running:
+                    lines.append(f"Note: {running[0].name} is running but is not the active "
+                                 "member. /start makes it the active one.")
+                if self._busy():
+                    lines.append(f"A /{self.op_kind} is still in progress.")
             ok, detail = await self.check_proxy()
             lines.append(("Stack: reachable (" if ok else "Stack: NOT reachable (") + detail + ")")
-            if running:
-                lines.append("Model servers: " + await self.check_servers())
+            if active_running:
+                lines.append("Model servers: " + self.servers_text(await self.server_states()))
             await self.send("\n".join(lines))
         await self._guarded("status", work)
 
-    def _cancel_waiter(self) -> None:
-        if self.waiter is not None and not self.waiter.done():
-            self.waiter.cancel()
-        self.waiter = None
-        self.waiting_for = None
+    # ---- /start: failover across the pool ------------------------------------------
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         async def work() -> None:
             async with self._control:
-                inst = await self.vast.instance()
-                if stable_state(inst) == "running":
-                    await self.send(f"Instance {self.cfg.vast_id} is already running.")
+                if self._busy("start"):
+                    await self.send("Already starting. I will message you when the stack is up.")
                     return
-                if self.waiting_for == "running" and self.waiter and not self.waiter.done():
-                    await self.send("Already starting. I will message you when it is running.")
+                ids = self.pool_ids()
+                if not ids:
+                    await self.send("/start failed: the pool is empty (set VAST_POOL or VAST_ID in .env).")
                     return
-                self._cancel_waiter()
-                await self.vast.set_state("running")
-                log.info("/start: start requested for instance %s", self.cfg.vast_id)
-                self._begin_wait("running", self.cfg.start_timeout)
-                await self.send(f"Start requested for instance {self.cfg.vast_id}. "
-                                "I will message you when Vast reports it running.")
+                if not self.cfg.vast_api_key:
+                    await self.send("/start failed: VAST_API_KEY is not set in .env.")
+                    return
+                self._cancel_op()
+                log.info("/start: pool %s", ", ".join(ids))
+                self._begin_op("start", self._start_sequence(ids))
         await self._guarded("start", work)
+
+    async def _start_sequence(self, ids: list[str]) -> None:
+        began = time.monotonic()
+        tried: list[str] = []           # in the order we tried them
+        errors: dict[str, str] = {}
+        announced_first = False
+
+        while True:
+            members = await self.snapshot_strict(ids)
+            for m in members:
+                if m.missing:
+                    errors.setdefault(m.id, "not found on this Vast account")
+
+            running = [m for m in members if m.state == "running"]
+            if running:
+                if len(running) > 1:
+                    await self.send("WARNING: " + " and ".join(m.name for m in running)
+                                    + f" are running at once. I am using {running[0].name}; "
+                                    "stop the other one in the Vast console.")
+                await self._go_live(running[0], began, already=running[0].id not in tried)
+                return
+
+            # A member that is still shutting down must be down before anything starts.
+            for m in members:
+                if m.actual == "running" and m.intended == "stopped":
+                    await self._ensure_stopped(m.id, send_stop=False)
+
+            pending = [m for m in members if m.intended == "running"]
+            if pending:
+                # Someone (an earlier /start, the console) already asked for a
+                # start. Wait for that one instead of starting a second member.
+                target = pending[0]
+                for extra in pending[1:]:
+                    await self._ensure_stopped(extra.id)
+                if target.id in tried:
+                    raise Abort(f"{target.name} still shows a pending start that I cancelled. "
+                                "I am not starting anything else. Check the Vast console.")
+                await self.send(f"{target.name} is already starting; waiting for it.")
+            else:
+                candidates = [m for m in members if m.inst is not None and m.id not in tried]
+                if not candidates:
+                    break
+                target = candidates[0]
+                if not announced_first:
+                    await self.send(f"Starting {target.name}. I will message you when the stack is up.")
+                else:
+                    await self.send(f"Trying {target.name} next.")
+                announced_first = True
+                # From here on a /stop must also stop this member, whatever
+                # happens to the request below.
+                self.op_target = target.id
+                try:
+                    await self.vast.set_state(target.id, "running")
+                except VastError as exc:
+                    tried.append(target.id)
+                    errors[target.id] = f"start request failed: {exc}"
+                    log.warning("/start: %s: %s", target.name, errors[target.id])
+                    await self.send(f"{target.name} did not start: {exc}")
+                    await self._ensure_stopped(target.id)
+                    self.op_target = None
+                    continue
+            announced_first = True
+            tried.append(target.id)
+            self.op_target = target.id
+            log.info("/start: waiting for %s to run", target.name)
+
+            started, why = await self._wait_running(target.id)
+            if started is not None:
+                await self._go_live(started, began, already=False)
+                return
+            errors[target.id] = why
+            log.warning("/start: %s: %s", target.name, why)
+            await self.send(f"{target.name} did not start: {why}")
+            # Cancel the pending start and make sure of it before moving on;
+            # otherwise it could come up later, next to the member that did start.
+            await self._ensure_stopped(target.id)
+            self.op_target = None
+
+        lines = ["No pool member could be started:"]
+        final = {m.id: m for m in await self.snapshot(ids)}
+        for member_id in ids:
+            m = final[member_id]
+            lines.append(f"- {m.name}: {m.describe()} - "
+                         + errors.get(member_id, "not tried"))
+        lines.append("Nothing is running, so nothing is billed for compute. "
+                     "Try /start again later, or add a member (docs/pool.md).")
+        await self.send("\n".join(lines))
+
+    async def _wait_running(self, member_id: str) -> tuple[Optional[Member], str]:
+        """Poll one member until Vast reports it running. Returns (member, "")
+        or (None, why it did not get there)."""
+        began = time.monotonic()
+        last: Optional[Member] = None
+        reverted = 0
+        while time.monotonic() - began < self.cfg.start_timeout:
+            await asyncio.sleep(self.cfg.wait_interval)
+            m = await self.read_member(member_id)
+            if m.inst is None:
+                if m.missing:
+                    return None, "it no longer exists on this Vast account"
+                log.warning("waiting for %s: %s", m.name, m.error)
+                continue
+            last = m
+            if m.state == "running":
+                return m, ""
+            # Someone (the console) asked for the opposite.
+            reverted = reverted + 1 if m.intended == "stopped" else 0
+            if reverted >= 2:
+                return None, "the start was cancelled from somewhere else"
+        why = f"not running after {fmt_duration(self.cfg.start_timeout)}"
+        if last is not None:
+            why += f" (state: {last.describe()}"
+            why += f"; Vast says: {last.note()})" if last.note() else ")"
+            why += ". Its GPU is probably rented to someone else"
+        else:
+            why += " (no answer from Vast)"
+        return None, why
+
+    async def _ensure_stopped(self, member_id: str, send_stop: bool = True) -> None:
+        """Cancel a start / stop a member and do not return until Vast
+        confirms it. Raises Abort if that cannot be confirmed: the caller
+        must then not start another member."""
+        name = self.name(member_id)
+        problem = ""
+        if send_stop:
+            try:
+                await self.vast.set_state(member_id, "stopped")
+            except VastError as exc:
+                if exc.kind == "notfound":
+                    return
+                problem = str(exc)
+        began = time.monotonic()
+        while time.monotonic() - began < self.cfg.stop_timeout:
+            m = await self.read_member(member_id)
+            if m.missing:
+                return
+            if m.inst is not None:
+                if m.intended == "stopped" and m.actual != "running":
+                    return
+                if send_stop and m.intended != "stopped":
+                    try:                                    # the first request did not take
+                        await self.vast.set_state(member_id, "stopped")
+                    except VastError as exc:
+                        problem = str(exc)
+            else:
+                problem = str(m.error)
+            await asyncio.sleep(self.cfg.wait_interval)
+        raise Abort(f"I could not confirm that {name} is stopped"
+                    + (f" ({problem})" if problem else "")
+                    + ", and I will not start a second member while one may be running. "
+                    "Check the Vast console; /stop asks it to stop again.")
+
+    async def _go_live(self, member: Member, began: float, already: bool) -> None:
+        """A member is running: point the tunnel at it and wait until the
+        model servers answer."""
+        self.op_target = member.id
+        self.known[member.id] = "running"
+        self._save_state()
+
+        # The direct SSH port appears a moment after "running".
+        waited = time.monotonic()
+        while (expects_direct_ssh(member.inst or {})
+               and not (ssh_endpoint(member.inst or {}) or (None, 0, False))[2]
+               and time.monotonic() - waited < self.cfg.endpoint_wait):
+            await asyncio.sleep(self.cfg.wait_interval)
+            fresh = await self.read_member(member.id)
+            if fresh.inst is not None:
+                member = fresh
+        changed, problem = self.activate(member)
+        if problem:
+            await self.send(
+                f"{member.name} is running, but I cannot point the tunnel at it: {problem}. "
+                "It keeps running and billing. Send /start again in a minute to retry, "
+                "or /stop to stop it.")
+            return
+
+        took = fmt_duration(time.monotonic() - began)
+        states = await self.server_states()
+        if all(s == "ok" for s in states.values()):
+            lead = "is already running and live" if already else f"is live ({took} after /start)"
+            await self.send(f"{member.name} {lead}: {self.servers_text(states)}. "
+                            f"It costs {fmt_rate(member.rate)} until it stops.")
+            return
+        if already:
+            await self.send(f"{member.name} is already running"
+                            + (" and is now the active member" if changed else "")
+                            + ". Waiting for the tunnel and the model servers.")
+        else:
+            await self.send(f"{member.name} is running (took {took}) and is the active member"
+                            + ". Waiting for the tunnel and the model servers.")
+
+        waited = time.monotonic()
+        checked = time.monotonic()
+        gone = 0
+        while time.monotonic() - waited < self.cfg.servers_timeout:
+            await asyncio.sleep(self.cfg.wait_interval)
+            states = await self.server_states()
+            if all(s == "ok" for s in states.values()):
+                total = fmt_duration(time.monotonic() - began)
+                await self.send(f"{member.name} is live ({total} after /start): "
+                                f"{self.servers_text(states)}. "
+                                f"It costs {fmt_rate(member.rate)} until it stops.")
+                return
+            if time.monotonic() - checked >= 3 * self.cfg.wait_interval:
+                checked = time.monotonic()
+                fresh = await self.read_member(member.id)
+                if fresh.inst is not None:
+                    gone = gone + 1 if fresh.state != "running" else 0
+                    if gone >= 2:
+                        self.known[member.id] = fresh.state or "stopped"
+                        self._save_state()
+                        await self.send(f"{member.name} stopped again while the servers were "
+                                        f"loading (now: {fresh.describe()}). Send /start to retry.")
+                        return
+        await self.send(
+            f"{member.name} is running, but the model servers do not all answer after "
+            f"{fmt_duration(self.cfg.servers_timeout)}: {self.servers_text(states)}. "
+            "It keeps running and billing. /health shows the pod's own view; /stop stops it.")
+
+    # ---- /stop -------------------------------------------------------------------------
 
     async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         async def work() -> None:
             async with self._control:
-                self._cancel_waiter()
-                try:
-                    inst = await self.vast.instance()
-                except VastError:
-                    inst = None     # cannot read the state: still send the stop
-                if inst is not None and stable_state(inst) == "stopped":
-                    await self.send(f"Instance {self.cfg.vast_id} is already stopped.")
+                # Also stop whatever an interrupted /start was in the middle of.
+                targets = [t for t in (self.cfg.vast_id, self.op_target) if t]
+                targets = list(dict.fromkeys(targets))
+                self._cancel_op()
+                if not targets:
+                    await self.send("/stop: there is no active member yet. /status shows the pool.")
                     return
-                await self.vast.set_state("stopped")
-                log.info("/stop: stop requested for instance %s", self.cfg.vast_id)
-                self._begin_wait("stopped", self.cfg.stop_timeout)
-                await self.send(f"Stop requested for instance {self.cfg.vast_id}. "
-                                "I will confirm when it has stopped.")
+                to_wait: list[str] = []
+                for member_id in targets:
+                    m = await self.read_member(member_id)
+                    if m.missing or (m.state == "stopped"):
+                        continue        # cannot read the state otherwise: still send the stop
+                    await self.vast.set_state(member_id, "stopped")
+                    log.info("/stop: stop requested for %s", self.name(member_id))
+                    to_wait.append(member_id)
+                if not to_wait:
+                    await self.send(f"{self.name(targets[0])} is already stopped."
+                                    + await self._others_running_text(targets))
+                    return
+                self._begin_op("stop", self._stop_sequence(to_wait))
+                await self.send("Stop requested for "
+                                + " and ".join(self.name(t) for t in to_wait)
+                                + ". I will confirm when it has stopped.")
         await self._guarded("stop", work)
 
-    def _begin_wait(self, target: str, timeout: float) -> None:
-        self.waiting_for = target
-        self.waiter = asyncio.create_task(self._wait_for(target, timeout))
-
-    async def _wait_for(self, target: str, timeout: float) -> None:
-        """After /start or /stop: poll until Vast reports the target state."""
+    async def _stop_sequence(self, targets: list[str]) -> None:
         began = time.monotonic()
+        left = list(targets)
         last = "no answer from Vast"
-        reverted = 0
-        other = "stopped" if target == "running" else "running"
-        try:
-            while time.monotonic() - began < timeout:
-                await asyncio.sleep(self.cfg.wait_interval)
-                try:
-                    inst = await self.vast.instance()
-                except VastError as exc:
-                    log.warning("waiting for %s: %s", target, exc)
+        while left and time.monotonic() - began < self.cfg.stop_timeout:
+            await asyncio.sleep(self.cfg.wait_interval)
+            for member_id in list(left):
+                m = await self.read_member(member_id)
+                if m.inst is None and not m.missing:
                     continue
-                last = describe_state(inst)
-                if stable_state(inst) == target:
-                    self.state["announced"] = target
-                    self._save_state()
-                    took = fmt_duration(time.monotonic() - began)
-                    if target == "running":
-                        await self.send(
-                            f"Instance {self.cfg.vast_id} is running (took {took}). The model "
-                            "servers need a few more minutes to load; /status shows when they answer.")
-                    else:
-                        await self.send(
-                            f"Instance {self.cfg.vast_id} has stopped (took {took}). "
-                            "Its disk is still billed until the instance is destroyed.")
-                    return
-                # Someone (the watchdog, the console) asked for the opposite.
-                reverted = reverted + 1 if str(inst.get("intended_status") or "").lower() == other else 0
-                if reverted >= 2:
-                    await self.send(f"Instance {self.cfg.vast_id}: the request was overridden; "
-                                    f"it is now {last}.")
-                    return
-            limit = fmt_duration(timeout)
-            if target == "running":
-                await self.send(
-                    f"Instance {self.cfg.vast_id} is not running after {limit} (now: {last}). "
-                    "Its GPU may be rented to someone else while it was stopped. The start "
-                    "request stays active on Vast, so it can still start later and cost "
-                    "money: send /stop to cancel it.")
-            else:
-                await self.send(
-                    f"Instance {self.cfg.vast_id} has not confirmed the stop after {limit} "
-                    f"(now: {last}). Check the Vast console; treat it as still running.")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("waiting for the instance to be %s failed", target)
-        finally:
-            if self.waiter is asyncio.current_task():
-                self.waiter = None
-                self.waiting_for = None
+                last = m.describe()
+                if m.missing or m.state == "stopped":
+                    left.remove(member_id)
+                    if not m.missing:
+                        self.known[member_id] = "stopped"
+        self._save_state()
+        names = " and ".join(self.name(t) for t in targets)
+        if left:
+            await self.send(
+                f"{' and '.join(self.name(t) for t in left)} has not confirmed the stop after "
+                f"{fmt_duration(self.cfg.stop_timeout)} (now: {last}). Check the Vast console; "
+                "treat it as still running.")
+            return
+        took = fmt_duration(time.monotonic() - began)
+        await self.send(f"{names} has stopped (took {took}). Its disk is still billed until "
+                        "the instance is destroyed." + await self._others_running_text(targets))
+
+    async def _others_running_text(self, stopped: list[str]) -> str:
+        """After a stop: is the pool down, or is something else still up?"""
+        others = [i for i in self.pool_ids() if i not in stopped]
+        members = await self.snapshot(others) if others else []
+        running = [m for m in members if m.state == "running"]
+        if running:
+            for m in members:
+                if m.state:
+                    self.known[m.id] = m.state
+            return (" Still running: " + ", ".join(m.name for m in running)
+                    + ". /stop only stops the active member; /start makes a running "
+                    "member the active one.")
+        if all(m.inst is not None or m.missing for m in members):
+            self.state["running_count"] = 0
+            return " No pool member is running now."
+        return ""
+
+    # ---- /health ---------------------------------------------------------------------------
 
     def ssh_settings(self) -> dict[str, str]:
-        # Read again on every use: the address can change when the instance
-        # restarts, and tunnel.ps1 picks up .env edits the same way.
+        # Read again on every use: the address changes when the active member
+        # changes, and tunnel.ps1 picks up .env edits the same way.
         v = load_values(self.cfg.env_file)
         return {
             "host": v.get("VAST_SSH_IP", ""),
@@ -748,14 +1277,17 @@ class FoundryBot:
 
     async def cmd_health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         async def work() -> None:
-            try:
-                inst = await self.vast.instance()
-                if stable_state(inst) != "running":
-                    await self.send(f"Instance {self.cfg.vast_id} is {describe_state(inst)}, so "
-                                    "there are no servers to check. /start starts it.")
-                    return
-            except VastError as exc:
-                log.warning("/health: could not read the instance state (%s); trying SSH anyway", exc)
+            if not self.cfg.vast_id:
+                await self.send("/health: there is no active member yet. /start brings one up.")
+                return
+            m = await self.read_member(self.cfg.vast_id)
+            if m.inst is not None and m.state != "running":
+                await self.send(f"{m.name} is {m.describe()}, so there are no servers "
+                                "to check. /start brings the stack up.")
+                return
+            if m.inst is None:
+                log.warning("/health: could not read the instance state (%s); trying SSH anyway",
+                            m.error)
             ssh = self.ssh_settings()
             if not ssh["host"] or not ssh["port"]:
                 await self.send("/health needs VAST_SSH_IP and VAST_SSH_PORT in .env.")
@@ -775,14 +1307,14 @@ class FoundryBot:
             code, out, err = await asyncio.to_thread(run_command, args, self.cfg.ssh_timeout)
             summary = format_health(out)
             if summary:
-                await self.send(summary)
+                await self.send(f"{m.name}\n{summary}")
                 return
             problem = (err.strip().splitlines() or out.strip().splitlines() or ["no output"])[-1]
             log.warning("/health: ssh exit %s: %s", code, problem)
             hint = ""
             if code in (None, 255):
-                hint = ("\nIf the instance was restarted, its SSH address may have changed: "
-                        "compare VAST_SSH_IP / VAST_SSH_PORT in .env with the Vast console.")
+                hint = ("\nIf the instance was restarted outside the bot, its SSH address may "
+                        "have changed: /start re-reads it from Vast and updates .env.")
             await self.send(f"/health could not get the pod's healthcheck: {problem[:300]}{hint}")
         await self._guarded("health", work)
 
@@ -800,42 +1332,83 @@ class FoundryBot:
 
     async def monitor_tick(self) -> None:
         now = time.time()
-        inst = None
-        try:
-            inst = await self.vast.instance()
-        except VastError as exc:
-            log.warning("monitor: %s", exc)
-        if inst is not None:
-            state = stable_state(inst)
-            self._account_runtime(state, inst, now)
-            previous = self.state.get("announced")
-            if state and state != previous:
-                if previous is None:
-                    self.state["announced"] = state         # first look: nothing to compare
-                    log.info("monitor: instance %s is %s", self.cfg.vast_id, state)
-                elif self.waiting_for == state:
-                    pass                                    # /start or /stop reports this one
-                else:
-                    log.info("monitor: instance %s changed %s -> %s",
-                             self.cfg.vast_id, previous, state)
-                    if await self.send(self._change_text(previous, state, inst)):
-                        self.state["announced"] = state     # else: try again next round
-            self._save_state()
-        await self._daily_tick(inst)
+        ids = self.pool_ids()
+        members: list[Member] = []
+        if ids and self.cfg.vast_api_key:
+            members = await self.snapshot(ids)
+            for m in members:
+                if m.inst is None and not m.missing:
+                    log.warning("monitor: %s: %s", m.name, m.error)
+        readable = [m for m in members if m.inst is not None]
+        running = [m for m in readable if m.state == "running"]
+        if readable:
+            self._account_runtime(running, now)
+        # "Everything is known and settled": only then is a count meaningful.
+        settled = bool(members) and all(
+            m.missing or (m.inst is not None and m.state is not None) for m in members)
 
-    def _change_text(self, previous: str, state: str, inst: dict[str, Any]) -> str:
-        head = f"Instance {self.cfg.vast_id} is now {state.upper()} (was {previous})."
+        if self._busy():
+            # A /start or /stop is at work and reports for itself.
+            self._save_state()
+            await self._daily_tick(running)
+            return
+
+        lines: list[str] = []
+        updates: dict[str, str] = {}
+        newly_running: list[Member] = []
+        for m in readable:
+            state, previous = m.state, self.known.get(m.id)
+            if not state or state == previous:
+                continue
+            updates[m.id] = state
+            if previous is None:
+                log.info("monitor: %s is %s", m.name, state)    # first look: not a change
+                continue
+            log.info("monitor: %s changed %s -> %s", m.name, previous, state)
+            lines.append(self._change_text(m, previous, state))
+            if state == "running":
+                newly_running.append(m)
+
+        # A member that came up outside the bot (console, on its own): if it is
+        # the only one running, point the tunnel at it.
+        if len(running) == 1 and newly_running and newly_running[0].id == running[0].id:
+            changed, problem = self.activate(running[0])
+            if problem:
+                lines.append(f"I could not point the tunnel at it: {problem}.")
+            elif changed:
+                lines.append("It is now the active member; the tunnel points at it.")
+
+        count_before = self.state.get("running_count")
+        if settled:
+            if not running and isinstance(count_before, int) and count_before > 0:
+                lines.append("No pool member is running now. /start brings one up.")
+            if len(running) > 1 and not self.state.get("double_warned"):
+                lines.append("WARNING: " + " and ".join(m.name for m in running)
+                             + " are running at once. Two members should never run "
+                             "together; stop one in the Vast console.")
+
+        if lines and not await self.send("\n".join(lines)):
+            self._save_state()                  # could not tell you: try again next round
+            await self._daily_tick(running)
+            return
+        self.known.update(updates)
+        if settled:
+            self.state["running_count"] = len(running)
+            self.state["double_warned"] = len(running) > 1
+        self._save_state()
+        await self._daily_tick(running)
+
+    def _change_text(self, m: Member, previous: str, state: str) -> str:
+        head = f"{m.name} is now {state.upper()} (was {previous})."
         if state == "stopped":
             return head + " If you did not stop it, the idle watchdog did."
         if state == "running":
-            rate = inst.get("dph_total")
-            if isinstance(rate, (int, float)):
-                head += f" It costs ${rate:.3f}/h until it stops."
-            return head
+            return head + (f" It costs {fmt_rate(m.rate)} until it stops."
+                           if m.rate is not None else "")
         return head + " Vast cannot reach the host machine."
 
-    def _account_runtime(self, state: Optional[str], inst: dict[str, Any], now: float) -> None:
-        """Add up how long the instance was seen running (for the daily line)."""
+    def _account_runtime(self, running: list[Member], now: float) -> None:
+        """Add up how long a member was seen running (for the daily line)."""
         last_at = self.state.get("seen_at")
         if self.state.get("seen_running") and isinstance(last_at, (int, float)):
             elapsed = now - last_at
@@ -845,12 +1418,12 @@ class FoundryBot:
                 if isinstance(rate, (int, float)):
                     self.state["run_cost"] = self.state.get("run_cost", 0.0) + elapsed / 3600.0 * rate
         self.state["seen_at"] = now
-        self.state["seen_running"] = state == "running"
-        rate = inst.get("dph_total")
-        if isinstance(rate, (int, float)):
-            self.state["rate"] = float(rate)
+        self.state["seen_running"] = bool(running)
+        rates = [m.rate for m in running if m.rate is not None]
+        if rates:
+            self.state["rate"] = sum(rates)
 
-    async def _daily_tick(self, inst: Optional[dict[str, Any]]) -> None:
+    async def _daily_tick(self, running: list[Member]) -> None:
         if not self.cfg.daily_cost:
             return
         now = datetime.now()
@@ -875,13 +1448,15 @@ class FoundryBot:
         except VastError as exc:
             log.warning("daily cost: %s", exc)
         ran = float(self.state.get("run_seconds", 0.0))
-        text = f"Daily cost: instance {self.cfg.vast_id} ran {fmt_hours(ran)} since the last report"
+        text = f"Daily cost: the pool ran {fmt_hours(ran)} since the last report"
         cost, rate = self.state.get("run_cost"), self.state.get("rate")
         if ran >= 60 and isinstance(cost, (int, float)) and isinstance(rate, (int, float)):
             text += f", roughly ${cost:.2f} at ${rate:.3f}/h"
         text += "."
-        if inst is not None:
-            text += f" It is {describe_state(inst)} now."
+        if running:
+            text += " Running now: " + ", ".join(m.name for m in running) + "."
+        else:
+            text += " Nothing is running now."
         if credit is not None:
             text += f" Vast credit: ${credit:.2f}"
             before = self.state.get("daily_credit")
@@ -922,18 +1497,19 @@ class FoundryBot:
                                 "the chat id from this log.",
                                 self.cfg.chat_id_problem or "TELEGRAM_CHAT_ID is not set")
                 else:
-                    log.info("bot online; answering chat id %s only", self.cfg.chat_id)
+                    log.info("bot online; answering chat id %s only; pool: %s",
+                             self.cfg.chat_id, ", ".join(self.pool_ids()) or "empty")
                     await self._publish_commands()
                     monitor = asyncio.create_task(self.monitor_loop())
                 await stop.wait()
                 log.info("stopping")
-                for task in (monitor, self.waiter):
+                for task in (monitor, self.op):
                     if task is not None and not task.done():
                         task.cancel()
                 await self.app.updater.stop()
                 await self.app.stop()
         finally:
-            for task in (monitor, self.waiter):
+            for task in (monitor, self.op):
                 if task is not None and not task.done():
                     task.cancel()
             await self.http.aclose()
@@ -941,9 +1517,9 @@ class FoundryBot:
     async def _publish_commands(self) -> None:
         """Show the command list in Telegram's menu, for our chat only."""
         commands = [
-            BotCommand("status", "Instance state and stack reachability"),
-            BotCommand("start", "Start the Vast instance"),
-            BotCommand("stop", "Stop the Vast instance"),
+            BotCommand("status", "Pool members and stack reachability"),
+            BotCommand("start", "Bring the stack up (with failover)"),
+            BotCommand("stop", "Stop the active member"),
             BotCommand("health", "Health of the three model servers"),
             BotCommand("help", "List of commands"),
         ]
