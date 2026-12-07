@@ -205,8 +205,9 @@ foreach ($k in @('VAST_SSH_IP', 'VAST_SSH_PORT')) {
 # Telegram bot (optional): installed only when TELEGRAM_BOT_TOKEN is set.
 $botEnabled = [bool]$cfg['TELEGRAM_BOT_TOKEN']
 if ($botEnabled) {
-    if ($cfg['TELEGRAM_CHAT_ID'] -and ($cfg['TELEGRAM_CHAT_ID'] -notmatch '^-?[0-9]+$')) {
-        Warn 'TELEGRAM_CHAT_ID in .env is not a number. The bot will answer nobody until it is (telegram\README.md, step 2).'
+    # One chat id, or several separated by commas (spaces around a comma are fine).
+    if ($cfg['TELEGRAM_CHAT_ID'] -and ($cfg['TELEGRAM_CHAT_ID'] -notmatch '^\s*-?[0-9]+(\s*,\s*-?[0-9]+)*\s*,?\s*$')) {
+        Warn 'TELEGRAM_CHAT_ID in .env must be a chat id (a number), or several separated by commas. An entry that is not a number lets nobody in (telegram\README.md, step 2).'
     }
     if (-not $cfg['TELEGRAM_CHAT_ID']) {
         Warn 'TELEGRAM_CHAT_ID is not set in .env yet. The bot will answer nobody; it logs the id of whoever messages it (telegram\README.md, step 2).'

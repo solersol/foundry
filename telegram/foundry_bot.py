@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Foundry Telegram control bot.
 
-Lets one Telegram chat see whether the stack is alive and start/stop the
-Vast.ai instances behind it:
+Lets the authorized Telegram chats see whether the stack is alive and
+start/stop the Vast.ai instances behind it:
 
   /status  every pool member (state, price, which one is active) and
            whether the stack answers on localhost:4000
@@ -10,6 +10,7 @@ Vast.ai instances behind it:
            one runs, point the tunnel at it, wait for the model servers
   /stop    stop the active member
   /health  the pod's own healthcheck (three model servers), over SSH
+  /who     the chats that are allowed to use the bot
   /help    list of commands
 
 The pool is VAST_POOL in .env (instance ids, priority order). A stopped
@@ -22,9 +23,9 @@ checks that no other member is running or about to run, and a start that
 did not succeed is cancelled and confirmed stopped before the next one is
 tried.
 
-It also polls the pool every 60 seconds and messages you when a member
-changes between running and stopped, when no member is running any more,
-and can send one cost line per day.
+It also polls the pool every 60 seconds and messages every authorized chat
+when a member changes between running and stopped, when no member is running
+any more, and can send one cost line per day.
 
 How it talks to the outside world:
   - Telegram: long polling only (outbound HTTPS). No webhook, no listening
@@ -32,8 +33,12 @@ How it talks to the outside world:
   - Vast.ai: REST API with "Authorization: Bearer VAST_API_KEY".
   - The pod: the same SSH key and address the tunnel uses.
 
-Only the chat whose id is TELEGRAM_CHAT_ID is answered. Every other chat is
-ignored without a reply.
+Only the chats listed in TELEGRAM_CHAT_ID (one id, or several separated by
+commas) are answered. Every other chat is ignored without a reply.
+
+The pool is shared: /start and /stop act on it whichever chat sends them,
+and what they do is reported to every authorized chat. Answers to questions
+(/status, /health, /who, /help) go only to the chat that asked.
 
 Settings come from C:\\foundry\\.env (see .env.example). The bot also WRITES
 three lines of that file when the active member changes: VAST_ID,
@@ -68,7 +73,7 @@ from typing import Any, Optional
 
 import httpx
 from telegram import BotCommand, BotCommandScopeChat, Update
-from telegram.error import InvalidToken, NetworkError, TelegramError
+from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -89,6 +94,7 @@ HELP_TEXT = (
     "/start - bring the stack up (tries the pool members in order)\n"
     "/stop - stop the active member\n"
     "/health - the three model servers, as the pod's healthcheck sees them\n"
+    "/who - the chats that are allowed to use me\n"
     "/help - this list\n"
     "\n"
     "I also message you when a member starts or stops by itself, and when "
@@ -198,6 +204,27 @@ def parse_pool(value: Optional[str]) -> list[str]:
     return ids
 
 
+def parse_chat_ids(value: Optional[str]) -> tuple[list[int], list[str]]:
+    """TELEGRAM_CHAT_ID: one chat id, or several separated by commas.
+    "123, -100456" -> ([123, -100456], []). The second list holds the entries
+    that are not chat ids; they authorize nobody.
+
+    Only a comma separates ids. "12345 67890" is one bad entry, not two ids:
+    a stray space must never turn one id into two other people's ids."""
+    ids: list[int] = []
+    bad: list[str] = []
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if re.fullmatch(r"-?[0-9]{1,20}", part):
+            if int(part) not in ids:
+                ids.append(int(part))
+        else:
+            bad.append(part)
+    return ids, bad
+
+
 def _truthy(value: Optional[str]) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -226,7 +253,7 @@ class Config:
     log_dir: Path
     state_file: Path
     token: str = ""
-    chat_id: Optional[int] = None
+    chat_ids: list[int] = field(default_factory=list)   # the authorized chats
     chat_id_problem: str = ""
     vast_id: str = ""               # the ACTIVE member; rewritten on failover
     vast_api_key: str = ""
@@ -259,12 +286,14 @@ class Config:
         cfg = cls(root=root, env_file=env_file, log_dir=log_dir,
                   state_file=log_dir / "bot-state.json")
         cfg.token = v.get("TELEGRAM_BOT_TOKEN", "")
-        chat = v.get("TELEGRAM_CHAT_ID", "")
-        if chat:
-            try:
-                cfg.chat_id = int(chat)
-            except ValueError:
-                cfg.chat_id_problem = "TELEGRAM_CHAT_ID is not a number"
+        cfg.chat_ids, bad = parse_chat_ids(v.get("TELEGRAM_CHAT_ID"))
+        if bad and len(bad) == 1 and not cfg.chat_ids:
+            cfg.chat_id_problem = "TELEGRAM_CHAT_ID is not a number"
+        elif bad:
+            cfg.chat_id_problem = ("TELEGRAM_CHAT_ID has " + str(len(bad)) + " entr"
+                                   + ("y that is" if len(bad) == 1 else "ies that are")
+                                   + " not a chat id (a number): "
+                                   + ", ".join(repr(b[:24]) for b in bad[:5]))
         vast_id = v.get("VAST_ID", "")
         cfg.vast_id = vast_id if vast_id.isdigit() else ""
         cfg.vast_api_key = v.get("VAST_API_KEY", "")
@@ -652,6 +681,7 @@ class FoundryBot:
         self.op: Optional[asyncio.Task] = None
         self.op_kind = ""
         self.op_target: Optional[str] = None    # member a /start is working on
+        self.op_by = ""                         # who sent the command behind self.op
         self._control = asyncio.Lock()
         self._ignored_seen: dict[int, float] = {}
         self._poll_error_at = 0.0
@@ -762,32 +792,64 @@ class FoundryBot:
             builder = builder.base_url(self.cfg.telegram_api_base + "/bot")
         app = builder.build()
 
-        if self.cfg.chat_id is not None:
-            # Only fresh messages from the one configured chat reach a command.
-            mine = (filters.Chat(chat_id=self.cfg.chat_id)
+        if self.cfg.chat_ids:
+            # Only fresh messages from an authorized chat reach a command.
+            mine = (filters.Chat(chat_id=list(self.cfg.chat_ids))
                     & filters.UpdateType.MESSAGE)
             app.add_handler(CommandHandler("status", self.cmd_status, filters=mine, block=False))
             app.add_handler(CommandHandler("health", self.cmd_health, filters=mine, block=False))
             app.add_handler(CommandHandler("start", self.cmd_start, filters=mine))
             app.add_handler(CommandHandler("stop", self.cmd_stop, filters=mine))
+            app.add_handler(CommandHandler("who", self.cmd_who, filters=mine, block=False))
             app.add_handler(CommandHandler("help", self.cmd_help, filters=mine))
         app.add_handler(MessageHandler(filters.ALL, self.on_other))
         app.add_error_handler(self.on_error)
         return app
 
-    async def send(self, text: str) -> bool:
-        """Message the configured chat. Never raises."""
-        if self.app is None or self.cfg.chat_id is None:
+    @property
+    def shared(self) -> bool:
+        """More than one chat is authorized."""
+        return len(self.cfg.chat_ids) > 1
+
+    async def send(self, text: str, to: Optional[int] = None,
+                   skip: Optional[int] = None) -> bool:
+        """Message every authorized chat, or only one of them (to=), or all
+        but one (skip=). A chat that is not authorized is never messaged.
+        Never raises. True if at least one chat got the message."""
+        if self.app is None:
+            return False
+        targets = [c for c in self.cfg.chat_ids if (to is None or c == to) and c != skip]
+        if not targets:
             return False
         text = redact(text)
         if len(text) > MAX_MESSAGE:
             text = text[:MAX_MESSAGE] + "\n[...]"
+        results = await asyncio.gather(*(self._send_one(c, text) for c in targets))
+        return any(results)
+
+    async def _send_one(self, chat_id: int, text: str) -> bool:
         try:
-            await self.app.bot.send_message(chat_id=self.cfg.chat_id, text=text)
+            await self.app.bot.send_message(chat_id=chat_id, text=text)
             return True
-        except Exception as exc:  # network trouble, Telegram errors
-            log.warning("could not send a Telegram message: %s: %s", type(exc).__name__, exc)
+        except (BadRequest, Forbidden) as exc:
+            # Telegram refuses: typically a chat that never opened the bot.
+            log.warning("could not send a Telegram message to chat %s: %s: %s. Has that chat "
+                        "opened the bot and pressed Start?", chat_id, type(exc).__name__, exc)
             return False
+        except Exception as exc:  # network trouble, other Telegram errors
+            log.warning("could not send a Telegram message to chat %s: %s: %s",
+                        chat_id, type(exc).__name__, exc)
+            return False
+
+    @staticmethod
+    def who(update: Update) -> str:
+        """Who sent this: "Name (chat id)", or "chat <id>" without a name."""
+        chat, user = update.effective_chat, update.effective_user
+        name = ""
+        if user is not None:
+            name = user.full_name or (f"@{user.username}" if user.username else "")
+        name = " ".join(name.split())[:40]
+        return f"{name} ({chat.id})" if name else f"chat {chat.id}"
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.error("error while handling an update: %s: %s",
@@ -805,23 +867,25 @@ class FoundryBot:
         chat = update.effective_chat
         if chat is None:
             return
-        if self.cfg.chat_id is not None and chat.id == self.cfg.chat_id:
+        if chat.id in self.cfg.chat_ids:
             if update.message is not None:      # not an edit
-                await self.send("I do not know that one. /help lists the commands.")
+                await self.send("I do not know that one. /help lists the commands.", to=chat.id)
             return
-        # Not our chat: never answer. Note the id once an hour per chat; that
-        # is also how you find your own id during setup.
+        # Not an authorized chat: never answer. Note the id once an hour per
+        # chat; that is also how you find an id to put into TELEGRAM_CHAT_ID.
         now = time.monotonic()
         if now - self._ignored_seen.get(chat.id, -1e9) > 3600:
             if len(self._ignored_seen) > 1000:
                 self._ignored_seen.clear()
             self._ignored_seen[chat.id] = now
-            if self.cfg.chat_id is None:
+            if not self.cfg.chat_ids:
                 log.info("message from chat id %s ignored: TELEGRAM_CHAT_ID is not set. If that "
                          "is you, put TELEGRAM_CHAT_ID=%s in .env and restart the FoundryBot task.",
                          chat.id, chat.id)
             else:
-                log.info("ignored a message from chat id %s (not TELEGRAM_CHAT_ID)", chat.id)
+                log.info("ignored a message from chat id %s (not in TELEGRAM_CHAT_ID). To let "
+                         "that chat use the bot, add its id to the list in .env, separated by "
+                         "a comma, and restart the FoundryBot task.", chat.id)
 
     # ---- checks ----------------------------------------------------------------
 
@@ -864,19 +928,20 @@ class FoundryBot:
 
     # ---- commands ---------------------------------------------------------------
 
-    async def _guarded(self, name: str, work) -> None:
-        """Run a command body; whatever goes wrong is logged and reported,
-        never raised into the polling loop."""
+    async def _guarded(self, name: str, chat: int, work) -> None:
+        """Run a command body; whatever goes wrong is logged and reported to
+        the chat that sent the command, never raised into the polling loop."""
         try:
             await work()
         except VastError as exc:
             log.warning("/%s: %s", name, exc)
-            await self.send(f"/{name} failed: {exc}")
+            await self.send(f"/{name} failed: {exc}", to=chat)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.exception("/%s failed", name)
-            await self.send(f"/{name} failed: {type(exc).__name__}. Details are in bot.log.")
+            await self.send(f"/{name} failed: {type(exc).__name__}. Details are in bot.log.",
+                            to=chat)
 
     def _busy(self, kind: str = "") -> bool:
         return (self.op is not None and not self.op.done()
@@ -885,10 +950,12 @@ class FoundryBot:
     def _cancel_op(self) -> None:
         if self.op is not None and not self.op.done():
             self.op.cancel()
-        self.op, self.op_kind, self.op_target = None, "", None
+        self.op, self.op_kind, self.op_target, self.op_by = None, "", None, ""
 
-    def _begin_op(self, kind: str, coro) -> None:
-        self.op_kind = kind
+    def _begin_op(self, kind: str, coro, by: str = "") -> None:
+        """Run a /start or /stop in the background. It belongs to the pool,
+        not to one chat: everything it reports goes to every authorized chat."""
+        self.op_kind, self.op_by = kind, by
         self.op = asyncio.create_task(self._run_op(kind, coro))
 
     async def _run_op(self, kind: str, coro) -> None:
@@ -907,12 +974,63 @@ class FoundryBot:
             await self.send(f"/{kind} failed: {type(exc).__name__}. Details are in bot.log.")
         finally:
             if self.op is asyncio.current_task():
-                self.op, self.op_kind, self.op_target = None, "", None
+                self.op, self.op_kind, self.op_target, self.op_by = None, "", None, ""
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await self.send(HELP_TEXT)
+        await self.send(HELP_TEXT, to=update.effective_chat.id)
+
+    async def cmd_who(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat.id
+
+        async def work() -> None:
+            ids = list(self.cfg.chat_ids)
+            looked_up = await asyncio.gather(*(self.chat_name(i) for i in ids))
+            lines = [f"Authorized chats ({len(ids)}):"]
+            unknown = False
+            for chat_id, (name, known) in zip(ids, looked_up):
+                row = f"- {chat_id}"
+                if name:
+                    row += f" {name}"
+                if chat_id == chat:
+                    row += " (this chat)"
+                if known is False:
+                    row += " - has not opened me yet"
+                    unknown = True
+                lines.append(row)
+            lines.append("Only these chats can use me; every other chat is ignored. The list "
+                         "is TELEGRAM_CHAT_ID in .env (restart the FoundryBot task after "
+                         "changing it).")
+            if unknown:
+                lines.append("A chat that has not opened me yet gets no messages: Telegram "
+                             "only lets me write to a chat after it has sent me something "
+                             "(open the bot and press Start, or send /who).")
+            await self.send("\n".join(lines), to=chat)
+        await self._guarded("who", chat, work)
+
+    async def chat_name(self, chat_id: int) -> tuple[str, Optional[bool]]:
+        """(name, known) of an authorized chat, asked from Telegram. known is
+        False when Telegram does not know the chat for this bot (it never
+        wrote to the bot), None when the question could not be answered."""
+        try:
+            info = await self.app.bot.get_chat(chat_id)
+        except Forbidden:               # blocked, or removed from the group
+            return "", False
+        except BadRequest as exc:
+            if "not found" in str(exc).lower():
+                return "", False
+            log.info("/who: could not look up chat %s: %s", chat_id, exc)
+            return "", None
+        except Exception as exc:        # network trouble: say nothing either way
+            log.info("/who: could not look up chat %s: %s", chat_id, type(exc).__name__)
+            return "", None
+        name = info.title or info.full_name or ""
+        if info.username:
+            name = f"{name} @{info.username}".strip()
+        return " ".join(name.split())[:60], True
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat.id
+
         async def work() -> None:
             ids = self.pool_ids()
             lines = []
@@ -942,33 +1060,50 @@ class FoundryBot:
                     lines.append(f"Note: {running[0].name} is running but is not the active "
                                  "member. /start makes it the active one.")
                 if self._busy():
-                    lines.append(f"A /{self.op_kind} is still in progress.")
+                    lines.append(f"A /{self.op_kind} is still in progress"
+                                 + (f" (from {self.op_by})." if self.shared and self.op_by
+                                    else "."))
             ok, detail = await self.check_proxy()
             lines.append(("Stack: reachable (" if ok else "Stack: NOT reachable (") + detail + ")")
             if active_running:
                 lines.append("Model servers: " + self.servers_text(await self.server_states()))
-            await self.send("\n".join(lines))
-        await self._guarded("status", work)
+            await self.send("\n".join(lines), to=chat)
+        await self._guarded("status", chat, work)
 
     # ---- /start: failover across the pool ------------------------------------------
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat, who = update.effective_chat.id, self.who(update)
+
         async def work() -> None:
+            # One /start at a time, whichever chat it comes from: the pool is
+            # shared. The lock makes "is one in progress?" and "begin one" a
+            # single step.
             async with self._control:
                 if self._busy("start"):
-                    await self.send("Already starting. I will message you when the stack is up.")
+                    log.info("/start from %s: one is already in progress (from %s)",
+                             who, self.op_by or "unknown")
+                    await self.send(
+                        "Start already in progress, started by "
+                        + (self.op_by or "an earlier /start")
+                        + ". I will message you when the stack is up.", to=chat)
                     return
                 ids = self.pool_ids()
                 if not ids:
-                    await self.send("/start failed: the pool is empty (set VAST_POOL or VAST_ID in .env).")
+                    await self.send("/start failed: the pool is empty (set VAST_POOL or "
+                                    "VAST_ID in .env).", to=chat)
                     return
                 if not self.cfg.vast_api_key:
-                    await self.send("/start failed: VAST_API_KEY is not set in .env.")
+                    await self.send("/start failed: VAST_API_KEY is not set in .env.", to=chat)
                     return
                 self._cancel_op()
-                log.info("/start: pool %s", ", ".join(ids))
-                self._begin_op("start", self._start_sequence(ids))
-        await self._guarded("start", work)
+                log.info("/start from %s: pool %s", who, ", ".join(ids))
+
+                async def sequence() -> None:
+                    await self.send(f"{who} sent /start.", skip=chat)   # the other chats
+                    await self._start_sequence(ids)
+                self._begin_op("start", sequence(), who)
+        await self._guarded("start", chat, work)
 
     async def _start_sequence(self, ids: list[str]) -> None:
         began = time.monotonic()
@@ -1191,32 +1326,49 @@ class FoundryBot:
     # ---- /stop -------------------------------------------------------------------------
 
     async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat, who = update.effective_chat.id, self.who(update)
+
         async def work() -> None:
             async with self._control:
                 # Also stop whatever an interrupted /start was in the middle of.
                 targets = [t for t in (self.cfg.vast_id, self.op_target) if t]
                 targets = list(dict.fromkeys(targets))
+                # /stop wins over a /start in progress, whoever sent that one.
+                # The other chats are told, whatever happens below.
+                for_others = f"{who} sent /stop."
+                cancelled = self._busy("start")
+                if cancelled:
+                    for_others += f" The /start from {self.op_by or 'earlier'} was cancelled."
+                    log.info("/stop from %s cancels the /start from %s", who, self.op_by)
                 self._cancel_op()
-                if not targets:
-                    await self.send("/stop: there is no active member yet. /status shows the pool.")
-                    return
-                to_wait: list[str] = []
-                for member_id in targets:
-                    m = await self.read_member(member_id)
-                    if m.missing or (m.state == "stopped"):
-                        continue        # cannot read the state otherwise: still send the stop
-                    await self.vast.set_state(member_id, "stopped")
-                    log.info("/stop: stop requested for %s", self.name(member_id))
-                    to_wait.append(member_id)
-                if not to_wait:
-                    await self.send(f"{self.name(targets[0])} is already stopped."
-                                    + await self._others_running_text(targets))
-                    return
-                self._begin_op("stop", self._stop_sequence(to_wait))
-                await self.send("Stop requested for "
-                                + " and ".join(self.name(t) for t in to_wait)
-                                + ". I will confirm when it has stopped.")
-        await self._guarded("stop", work)
+                told = False
+                try:
+                    if not targets:
+                        await self.send("/stop: there is no active member yet. "
+                                        "/status shows the pool.", to=chat)
+                        return
+                    to_wait: list[str] = []
+                    for member_id in targets:
+                        m = await self.read_member(member_id)
+                        if m.missing or (m.state == "stopped"):
+                            continue    # cannot read the state otherwise: still send the stop
+                        await self.vast.set_state(member_id, "stopped")
+                        log.info("/stop from %s: stop requested for %s", who, self.name(member_id))
+                        to_wait.append(member_id)
+                    if not to_wait:
+                        await self.send(f"{self.name(targets[0])} is already stopped."
+                                        + await self._others_running_text(targets), to=chat)
+                        return
+                    self._begin_op("stop", self._stop_sequence(to_wait), who)
+                    text = ("Stop requested for " + " and ".join(self.name(t) for t in to_wait)
+                            + ". I will confirm when it has stopped.")
+                    told = True
+                    await asyncio.gather(self.send(text, to=chat),
+                                         self.send(f"{for_others} {text}", skip=chat))
+                finally:
+                    if cancelled and not told:
+                        await self.send(for_others, skip=chat)
+        await self._guarded("stop", chat, work)
 
     async def _stop_sequence(self, targets: list[str]) -> None:
         began = time.monotonic()
@@ -1276,13 +1428,18 @@ class FoundryBot:
         }
 
     async def cmd_health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat.id
+
+        async def send(text: str) -> None:
+            await self.send(text, to=chat)
+
         async def work() -> None:
             if not self.cfg.vast_id:
-                await self.send("/health: there is no active member yet. /start brings one up.")
+                await send("/health: there is no active member yet. /start brings one up.")
                 return
             m = await self.read_member(self.cfg.vast_id)
             if m.inst is not None and m.state != "running":
-                await self.send(f"{m.name} is {m.describe()}, so there are no servers "
+                await send(f"{m.name} is {m.describe()}, so there are no servers "
                                 "to check. /start brings the stack up.")
                 return
             if m.inst is None:
@@ -1290,11 +1447,11 @@ class FoundryBot:
                             m.error)
             ssh = self.ssh_settings()
             if not ssh["host"] or not ssh["port"]:
-                await self.send("/health needs VAST_SSH_IP and VAST_SSH_PORT in .env.")
+                await send("/health needs VAST_SSH_IP and VAST_SSH_PORT in .env.")
                 return
             program = find_ssh(self.cfg.ssh_bin)
             if not program:
-                await self.send("/health failed: ssh.exe not found on this machine.")
+                await send("/health failed: ssh.exe not found on this machine.")
                 return
             args = [
                 program,
@@ -1307,7 +1464,7 @@ class FoundryBot:
             code, out, err = await asyncio.to_thread(run_command, args, self.cfg.ssh_timeout)
             summary = format_health(out)
             if summary:
-                await self.send(f"{m.name}\n{summary}")
+                await send(f"{m.name}\n{summary}")
                 return
             problem = (err.strip().splitlines() or out.strip().splitlines() or ["no output"])[-1]
             log.warning("/health: ssh exit %s: %s", code, problem)
@@ -1315,8 +1472,8 @@ class FoundryBot:
             if code in (None, 255):
                 hint = ("\nIf the instance was restarted outside the bot, its SSH address may "
                         "have changed: /start re-reads it from Vast and updates .env.")
-            await self.send(f"/health could not get the pod's healthcheck: {problem[:300]}{hint}")
-        await self._guarded("health", work)
+            await send(f"/health could not get the pod's healthcheck: {problem[:300]}{hint}")
+        await self._guarded("health", chat, work)
 
     # ---- passive monitoring --------------------------------------------------------
 
@@ -1492,13 +1649,18 @@ class FoundryBot:
                 await self.app.updater.start_polling(
                     timeout=20, bootstrap_retries=-1, drop_pending_updates=True,
                     allowed_updates=["message"], error_callback=self._on_poll_error)
-                if self.cfg.chat_id is None:
+                if not self.cfg.chat_ids:
                     log.warning("%s. Ignoring every chat. Send the bot any message, then read "
                                 "the chat id from this log.",
                                 self.cfg.chat_id_problem or "TELEGRAM_CHAT_ID is not set")
                 else:
-                    log.info("bot online; answering chat id %s only; pool: %s",
-                             self.cfg.chat_id, ", ".join(self.pool_ids()) or "empty")
+                    if self.cfg.chat_id_problem:
+                        log.warning("%s. Those entries authorize nobody; fix them in .env.",
+                                    self.cfg.chat_id_problem)
+                    log.info("bot online; answering chat id%s %s only; pool: %s",
+                             "s" if self.shared else "",
+                             ", ".join(str(c) for c in self.cfg.chat_ids),
+                             ", ".join(self.pool_ids()) or "empty")
                     await self._publish_commands()
                     monitor = asyncio.create_task(self.monitor_loop())
                 await stop.wait()
@@ -1515,19 +1677,22 @@ class FoundryBot:
             await self.http.aclose()
 
     async def _publish_commands(self) -> None:
-        """Show the command list in Telegram's menu, for our chat only."""
+        """Show the command list in Telegram's menu, for the authorized chats only."""
         commands = [
             BotCommand("status", "Pool members and stack reachability"),
             BotCommand("start", "Bring the stack up (with failover)"),
             BotCommand("stop", "Stop the active member"),
             BotCommand("health", "Health of the three model servers"),
+            BotCommand("who", "Chats allowed to use this bot"),
             BotCommand("help", "List of commands"),
         ]
-        try:
-            await self.app.bot.set_my_commands(
-                commands, scope=BotCommandScopeChat(chat_id=self.cfg.chat_id))
-        except Exception as exc:
-            log.info("could not publish the command menu (harmless): %s", type(exc).__name__)
+        for chat_id in self.cfg.chat_ids:
+            try:
+                await self.app.bot.set_my_commands(
+                    commands, scope=BotCommandScopeChat(chat_id=chat_id))
+            except Exception as exc:    # e.g. a chat that never opened the bot
+                log.info("could not publish the command menu for chat %s (harmless): %s",
+                         chat_id, type(exc).__name__)
 
 
 def main() -> int:

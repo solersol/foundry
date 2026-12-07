@@ -62,7 +62,7 @@ rented or downloaded unless you run the one script made for that
 | **Model files** | on the pod, see below | your own local files |
 | On-start script | the instance's settings in the Vast console | paste from deploy step 13 |
 | `VAST_ID`, `VAST_API_KEY` | `C:\foundry\.env` | optional for phase 1 (needed by the Telegram bot, the Vast CLI and phase 2) |
-| Optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | `C:\foundry\.env` | only for the Telegram bot; see [telegram/README.md](telegram/README.md) |
+| Optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (one chat id, or several separated by commas) | `C:\foundry\.env` | only for the Telegram bot; see [telegram/README.md](telegram/README.md) |
 | Optional: `VAST_POOL`, and a model list `C:\foundry\models.txt` | `C:\foundry\.env`; the list is its own git-ignored file | only for the instance pool; see [docs/pool.md](docs/pool.md) |
 | Phase 2 only: `HEAVY_ID`, `HEAVY_KEY`, `${HEAVY_MODEL_DIR}`, the ~510 GB checkpoint | see [heavy/README.md](heavy/README.md) | when you rent the 4x H200 instance |
 
@@ -191,7 +191,8 @@ C:\foundry\.venv\Scripts\vastai stop instance <VAST_ID>
 Check on the stack and start or stop the instance from your phone, without
 opening the Vast console. The bot runs on the Windows box as a third hidden
 task (`FoundryBot`), makes outbound connections only (long polling: no
-webhook, no open port), and obeys exactly one chat.
+webhook, no open port), and obeys only the chats you list in
+`TELEGRAM_CHAT_ID` (one, or several separated by commas).
 
 | Command   | What you get |
 |-----------|--------------|
@@ -199,11 +200,12 @@ webhook, no open port), and obeys exactly one chat.
 | `/start`  | brings the stack up, then a message when the model servers answer |
 | `/stop`   | stops the active instance, then a confirmation |
 | `/health` | the three model servers, as `pod/healthcheck.sh` reports them |
+| `/who`    | the chats that are allowed to use the bot |
 | `/help`   | the list above |
 
-It also messages you whenever an instance changes between running and
-stopped by itself (for example when the idle watchdog stops it), and can
-send one cost line per day.
+It also messages every listed chat whenever an instance changes between
+running and stopped by itself (for example when the idle watchdog stops
+it), and can send one cost line per day.
 
 Setup takes five minutes: [telegram/README.md](telegram/README.md).
 
