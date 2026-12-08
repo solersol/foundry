@@ -28,6 +28,12 @@
 # A problem installing the bot is reported as a warning and never blocks the
 # tunnel or the proxy. See telegram\README.md.
 #
+# Optional heavy tier: when HEAVY_ID is set in .env, it also registers, with
+# the same settings:
+#        FoundryTunnelHeavy -> windows\tunnel-heavy.ps1  (SSH tunnel to the heavy instance)
+# When HEAVY_ID is not set, a FoundryTunnelHeavy task from an earlier run is
+# removed. See heavy\README.md.
+#
 # Options:
 #   -PromptForPassword   store your Windows password with the tasks (classic
 #                        "Run whether user is logged on or not"). Default is
@@ -63,6 +69,9 @@ $Tasks   = @(
 # Optional third task; added to $Tasks further down when the bot is enabled.
 $BotTask = @{ Name = 'FoundryBot'; Script = (Join-Path $PSScriptRoot 'start-bot.ps1');
               Description = 'Foundry: Telegram control bot, outbound long polling only (windows\start-bot.ps1)' }
+# Optional heavy tunnel; added to $Tasks further down when HEAVY_ID is set.
+$HeavyTask = @{ Name = 'FoundryTunnelHeavy'; Script = (Join-Path $PSScriptRoot 'tunnel-heavy.ps1');
+                Description = 'Foundry: SSH tunnel localhost:8000 -> heavy Vast instance (windows\tunnel-heavy.ps1)' }
 $BotVenv = Join-Path $Root '.venv-bot'
 $BotRequirements = Join-Path $Root 'telegram\requirements.txt'
 
@@ -142,7 +151,10 @@ function Protect-File {
 
 function Stop-FoundryProcesses {
     # Stop anything a previous run left behind: the launcher scripts, the
-    # tunnel's ssh.exe, and whatever runs out of our two venvs (proxy, bot).
+    # tunnels' ssh.exe, and whatever runs out of our two venvs (proxy, bot).
+    # The heavy tunnel's ssh.exe is the one started with "-L 127.0.0.1:..."
+    # and our known_hosts file; other ssh tunnels on this box are left alone.
+    $ownHosts = (Join-Path $KeysDir 'known_hosts').ToLower()
     $venvPrefix = ($Venv.TrimEnd('\') + '\').ToLower()
     $botPrefix  = ($BotVenv.TrimEnd('\') + '\').ToLower()
     foreach ($p in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
@@ -150,8 +162,9 @@ function Stop-FoundryProcesses {
         $exe = ([string]$p.ExecutablePath).ToLower()
         $kill = $false
         if ($p.ProcessId -eq $PID) { continue }
-        if ($p.Name -eq 'powershell.exe' -and ($cl -like '*windows\tunnel.ps1*' -or $cl -like '*windows\start-litellm.ps1*' -or $cl -like '*windows\start-bot.ps1*')) { $kill = $true }
+        if ($p.Name -eq 'powershell.exe' -and ($cl -like '*windows\tunnel.ps1*' -or $cl -like '*windows\tunnel-heavy.ps1*' -or $cl -like '*windows\start-litellm.ps1*' -or $cl -like '*windows\start-bot.ps1*')) { $kill = $true }
         if ($p.Name -eq 'ssh.exe' -and $cl -like '*8001:127.0.0.1:8001*') { $kill = $true }
+        if ($p.Name -eq 'ssh.exe' -and $cl -like '*-L 127.0.0.1:*:127.0.0.1:*' -and $cl.ToLower().Contains($ownHosts)) { $kill = $true }
         if ($exe -and ($exe.StartsWith($venvPrefix) -or $exe.StartsWith($botPrefix))) { $kill = $true }
         if ($kill) {
             try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { }
@@ -199,6 +212,26 @@ foreach ($k in @('VAST_SSH_IP', 'VAST_SSH_PORT')) {
     if (-not $cfg[$k]) {
         Warn ('{0} is not set in .env yet. The tunnel task will wait until it is (no reinstall needed).' -f $k)
         $tunnelReady = $false
+    }
+}
+
+# Heavy tier (optional): its tunnel task is installed only when HEAVY_ID is set.
+$heavyEnabled = [bool]$cfg['HEAVY_ID']
+if ($heavyEnabled) {
+    if ($cfg['HEAVY_ID'] -notmatch '^[0-9]+$') {
+        Warn 'HEAVY_ID in .env is not a number (a Vast instance id). The bot cannot start or stop the heavy instance until it is.'
+    }
+    if (-not $cfg['HEAVY_SSH_HOST'] -or -not $cfg['HEAVY_SSH_PORT']) {
+        Warn 'HEAVY_SSH_HOST / HEAVY_SSH_PORT are not set in .env yet. The heavy tunnel waits until they are; the Telegram bot fills them in on "/start heavy".'
+    }
+    $heavyLocal = $cfg['HEAVY_LOCAL_PORT']
+    if (-not $heavyLocal) { $heavyLocal = '8000' }
+    if (@('4000', '8001', '8002', '8003') -contains $heavyLocal) {
+        Warn ('HEAVY_LOCAL_PORT={0} is already used by the proxy or the pool tunnel. Choose another port (default 8000).' -f $heavyLocal)
+    }
+    if (-not (Test-Path -LiteralPath $HeavyTask.Script)) {
+        Warn ('{0} is missing; skipping the heavy tunnel.' -f $HeavyTask.Script)
+        $heavyEnabled = $false
     }
 }
 
@@ -252,8 +285,10 @@ foreach ($t in $Tasks) {
         Stop-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue
     }
 }
-if (Get-ScheduledTask -TaskName $BotTask.Name -ErrorAction SilentlyContinue) {
-    Stop-ScheduledTask -TaskName $BotTask.Name -ErrorAction SilentlyContinue
+foreach ($t in @($BotTask, $HeavyTask)) {
+    if (Get-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue
+    }
 }
 Stop-FoundryProcesses
 
@@ -347,6 +382,16 @@ if ($botEnabled) {
     Say 'Telegram bot: not installed (optional; set TELEGRAM_BOT_TOKEN in .env, see telegram\README.md)'
 }
 
+# Heavy tunnel (optional).
+if ($heavyEnabled) {
+    $Tasks += ,$HeavyTask
+} elseif (Get-ScheduledTask -TaskName $HeavyTask.Name -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $HeavyTask.Name -Confirm:$false
+    Say 'heavy tier is not enabled: removed the FoundryTunnelHeavy task'
+} else {
+    Say 'heavy tier: not installed (optional; set HEAVY_ID in .env, see heavy\README.md)'
+}
+
 # ---- 4. folders and permissions ---------------------------------------------------
 foreach ($d in @($KeysDir, $LogDir)) {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -361,6 +406,15 @@ if (Test-Path -LiteralPath $key) {
 } else {
     Warn ('SSH key not found at {0}. Create it (docs\deploy.md, step 3); the tunnel task waits for it.' -f $key)
     $tunnelReady = $false
+}
+$heavyKey = $cfg['HEAVY_SSH_KEY']
+if ($heavyEnabled -and $heavyKey -and ($heavyKey -ne $key)) {
+    if (Test-Path -LiteralPath $heavyKey) {
+        Protect-File -Path $heavyKey -User $User -UserRights 'R'
+        Say ('SSH key permissions restricted: {0}' -f $heavyKey)
+    } else {
+        Warn ('HEAVY_SSH_KEY not found at {0}; the heavy tunnel waits for it.' -f $heavyKey)
+    }
 }
 
 # ---- 5. scheduled tasks -------------------------------------------------------------
@@ -465,6 +519,10 @@ if ($botEnabled -and $cfg['TELEGRAM_CHAT_ID']) {
 } elseif ($botEnabled) {
     Write-Host 'Telegram bot  : task FoundryBot started, but it answers nobody until TELEGRAM_CHAT_ID is set.'
     Write-Host ('                Send the bot any message, then find your id:  Select-String "TELEGRAM_CHAT_ID=" {0}\bot.log' -f $LogDir)
+}
+if ($heavyEnabled) {
+    Write-Host ('Heavy tunnel  : task FoundryTunnelHeavy started; it retries every 10s while the heavy instance is')
+    Write-Host ('                stopped. Log: {0}\tunnel-heavy.log' -f $LogDir)
 }
 Write-Host ('Task Scheduler: taskschd.msc -> View -> Show Hidden Tasks -> ' + (($Tasks | ForEach-Object { $_.Name }) -join ', '))
 if (-not $up) { exit 1 }

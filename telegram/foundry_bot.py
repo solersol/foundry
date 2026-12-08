@@ -13,6 +13,12 @@ start/stop the Vast.ai instances behind it:
   /who     the chats that are allowed to use the bot
   /help    list of commands
 
+With HEAVY_ID in .env there is a second, separate instance, the heavy tier
+(heavy/README.md): "/start heavy", "/stop heavy" and "/health heavy" act on
+it, and /status shows it below the pool. It serves another model through its
+own tunnel, so it may run at the same time as a pool member; the bot only
+makes sure that heavy itself is not started twice.
+
 The pool is VAST_POOL in .env (instance ids, priority order). A stopped
 instance's GPU can be rented by someone else, so one instance alone can be
 unstartable; with several members /start fails over to the next one.
@@ -43,7 +49,9 @@ and what they do is reported to every authorized chat. Answers to questions
 Settings come from C:\\foundry\\.env (see .env.example). The bot also WRITES
 three lines of that file when the active member changes: VAST_ID,
 VAST_SSH_IP and VAST_SSH_PORT (windows\\tunnel.ps1 re-reads them before every
-connection attempt). Nothing else in the file is touched.
+connection attempt), and two when the heavy instance comes up: HEAVY_SSH_HOST
+and HEAVY_SSH_PORT (for windows\\tunnel-heavy.ps1). Nothing else in the file
+is touched.
 
 Normally started by the "FoundryBot" scheduled task through
 windows\\start-bot.ps1. By hand:
@@ -96,6 +104,8 @@ HELP_TEXT = (
     "/health - the three model servers, as the pod's healthcheck sees them\n"
     "/who - the chats that are allowed to use me\n"
     "/help - this list\n"
+    "/start heavy, /stop heavy, /health heavy - the same for the heavy "
+    "instance, if one is set up\n"
     "\n"
     "I also message you when a member starts or stops by itself, and when "
     "no member is running any more."
@@ -276,6 +286,14 @@ class Config:
     ssh_bin: str = ""
     ssh_timeout: float = 45.0
     telegram_api_base: str = ""     # tests only; empty = the real Telegram API
+    # The heavy tier: one more instance with one model server, behind its own
+    # tunnel (windows\tunnel-heavy.ps1). Empty heavy_id = no heavy tier.
+    heavy_id: str = ""
+    heavy_key: str = ""             # the heavy model server's API key, if it has one
+    heavy_url: str = "http://127.0.0.1:8000"    # local end of the heavy tunnel
+    heavy_start_timeout: float = 600.0          # how long to wait for "running"
+    heavy_boot_timeout: float = 1800.0          # after "running": tunnel + model load
+    heavy_watchdog_command: str = "bash /workspace/heavy-watchdog.sh --status"
 
     @classmethod
     def load(cls, root: Path) -> "Config":
@@ -314,10 +332,19 @@ class Config:
             if role.strip() in cfg.server_urls and url.strip():
                 cfg.server_urls[role.strip()] = url.strip()
         cfg.telegram_api_base = v.get("TELEGRAM_API_BASE", "").rstrip("/")
+        heavy_id = v.get("HEAVY_ID", "")
+        cfg.heavy_id = heavy_id if heavy_id.isdigit() else ""
+        cfg.heavy_key = v.get("HEAVY_KEY", "")
+        local_port = v.get("HEAVY_LOCAL_PORT", "")
+        if local_port.isdigit() and 0 < int(local_port) < 65536:
+            cfg.heavy_url = f"http://127.0.0.1:{int(local_port)}"
+        cfg.heavy_url = (v.get("BOT_HEAVY_URL") or cfg.heavy_url).rstrip("/")   # tests only
+        cfg.heavy_start_timeout = _seconds(v.get("HEAVY_START_TIMEOUT"), cfg.heavy_start_timeout)
+        cfg.heavy_boot_timeout = _seconds(v.get("HEAVY_BOOT_TIMEOUT"), cfg.heavy_boot_timeout)
         return cfg
 
     def secrets(self) -> list[str]:
-        return [s for s in (self.token, self.vast_api_key, self.master_key) if s]
+        return [s for s in (self.token, self.vast_api_key, self.master_key, self.heavy_key) if s]
 
 
 # --------------------------------------------------------------------------
@@ -682,6 +709,11 @@ class FoundryBot:
         self.op_kind = ""
         self.op_target: Optional[str] = None    # member a /start is working on
         self.op_by = ""                         # who sent the command behind self.op
+        # The same for the heavy instance. It has its own slot because a
+        # heavy /start and a pool /start may be in progress at the same time.
+        self.hop: Optional[asyncio.Task] = None
+        self.hop_kind = ""
+        self.hop_by = ""
         self._control = asyncio.Lock()
         self._ignored_seen: dict[int, float] = {}
         self._poll_error_at = 0.0
@@ -726,7 +758,9 @@ class FoundryBot:
         ids = parse_pool(load_values(self.cfg.env_file).get("VAST_POOL"))
         if self.cfg.vast_id and self.cfg.vast_id not in ids:
             ids.append(self.cfg.vast_id)
-        return ids
+        # The heavy instance is not a pool member, even if it was typed into
+        # VAST_POOL: the pool's rules (one at a time, failover) are not for it.
+        return [i for i in ids if i != self.cfg.heavy_id]
 
     def name(self, member_id: str) -> str:
         label = self.labels.get(member_id, "")
@@ -958,23 +992,48 @@ class FoundryBot:
         self.op_kind, self.op_by = kind, by
         self.op = asyncio.create_task(self._run_op(kind, coro))
 
-    async def _run_op(self, kind: str, coro) -> None:
+    async def _run_op(self, kind: str, coro, heavy: bool = False) -> None:
+        name = f"{kind} heavy" if heavy else kind
         try:
             await coro
         except asyncio.CancelledError:
             raise
         except Abort as exc:
-            log.warning("/%s stopped: %s", kind, exc)
+            log.warning("/%s stopped: %s", name, exc)
             await self.send(str(exc))
         except VastError as exc:
-            log.warning("/%s: %s", kind, exc)
-            await self.send(f"/{kind} failed: {exc}")
+            log.warning("/%s: %s", name, exc)
+            await self.send(f"/{name} failed: {exc}")
         except Exception as exc:
-            log.exception("/%s failed", kind)
-            await self.send(f"/{kind} failed: {type(exc).__name__}. Details are in bot.log.")
+            log.exception("/%s failed", name)
+            await self.send(f"/{name} failed: {type(exc).__name__}. Details are in bot.log.")
         finally:
             if self.op is asyncio.current_task():
                 self.op, self.op_kind, self.op_target, self.op_by = None, "", None, ""
+            if self.hop is asyncio.current_task():
+                self.hop, self.hop_kind, self.hop_by = None, "", ""
+
+    def _heavy_busy(self, kind: str = "") -> bool:
+        return (self.hop is not None and not self.hop.done()
+                and (not kind or self.hop_kind == kind))
+
+    def _heavy_cancel(self) -> None:
+        if self.hop is not None and not self.hop.done():
+            self.hop.cancel()
+        self.hop, self.hop_kind, self.hop_by = None, "", ""
+
+    def _heavy_begin(self, kind: str, coro, by: str = "") -> None:
+        self.hop_kind, self.hop_by = kind, by
+        self.hop = asyncio.create_task(self._run_op(kind, coro, heavy=True))
+
+    @staticmethod
+    def _tier(context: ContextTypes.DEFAULT_TYPE) -> str:
+        """What a command was aimed at: "" (the pool), "heavy", or "?" for
+        anything else typed after the command."""
+        args = [a.lower() for a in (getattr(context, "args", None) or [])]
+        if not args:
+            return ""
+        return "heavy" if args == ["heavy"] else "?"
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self.send(HELP_TEXT, to=update.effective_chat.id)
@@ -1067,6 +1126,7 @@ class FoundryBot:
             lines.append(("Stack: reachable (" if ok else "Stack: NOT reachable (") + detail + ")")
             if active_running:
                 lines.append("Model servers: " + self.servers_text(await self.server_states()))
+            lines.extend(await self._heavy_status_lines())
             await self.send("\n".join(lines), to=chat)
         await self._guarded("status", chat, work)
 
@@ -1074,6 +1134,15 @@ class FoundryBot:
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat, who = update.effective_chat.id, self.who(update)
+        tier = self._tier(context)
+        if tier == "heavy":
+            await self._cmd_start_heavy(chat, who)
+            return
+        if tier:
+            # Never guess: a typo must not start a paid instance.
+            await self.send("I only know /start (the pool) and /start heavy. Nothing was started.",
+                            to=chat)
+            return
 
         async def work() -> None:
             # One /start at a time, whichever chat it comes from: the pool is
@@ -1192,13 +1261,15 @@ class FoundryBot:
                      "Try /start again later, or add a member (docs/pool.md).")
         await self.send("\n".join(lines))
 
-    async def _wait_running(self, member_id: str) -> tuple[Optional[Member], str]:
+    async def _wait_running(self, member_id: str,
+                            timeout: Optional[float] = None) -> tuple[Optional[Member], str]:
         """Poll one member until Vast reports it running. Returns (member, "")
         or (None, why it did not get there)."""
+        timeout = self.cfg.start_timeout if timeout is None else timeout
         began = time.monotonic()
         last: Optional[Member] = None
         reverted = 0
-        while time.monotonic() - began < self.cfg.start_timeout:
+        while time.monotonic() - began < timeout:
             await asyncio.sleep(self.cfg.wait_interval)
             m = await self.read_member(member_id)
             if m.inst is None:
@@ -1213,7 +1284,7 @@ class FoundryBot:
             reverted = reverted + 1 if m.intended == "stopped" else 0
             if reverted >= 2:
                 return None, "the start was cancelled from somewhere else"
-        why = f"not running after {fmt_duration(self.cfg.start_timeout)}"
+        why = f"not running after {fmt_duration(timeout)}"
         if last is not None:
             why += f" (state: {last.describe()}"
             why += f"; Vast says: {last.note()})" if last.note() else ")"
@@ -1222,7 +1293,8 @@ class FoundryBot:
             why += " (no answer from Vast)"
         return None, why
 
-    async def _ensure_stopped(self, member_id: str, send_stop: bool = True) -> None:
+    async def _ensure_stopped(self, member_id: str, send_stop: bool = True,
+                              heavy: bool = False) -> None:
         """Cancel a start / stop a member and do not return until Vast
         confirms it. Raises Abort if that cannot be confirmed: the caller
         must then not start another member."""
@@ -1251,6 +1323,11 @@ class FoundryBot:
             else:
                 problem = str(m.error)
             await asyncio.sleep(self.cfg.wait_interval)
+        if heavy:
+            raise Abort(f"Heavy: I could not confirm that {name} is stopped"
+                        + (f" ({problem})" if problem else "")
+                        + ". It may still come up and bill. Check the Vast console; "
+                        "/stop heavy asks it to stop again.")
         raise Abort(f"I could not confirm that {name} is stopped"
                     + (f" ({problem})" if problem else "")
                     + ", and I will not start a second member while one may be running. "
@@ -1327,6 +1404,14 @@ class FoundryBot:
 
     async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat, who = update.effective_chat.id, self.who(update)
+        tier = self._tier(context)
+        if tier == "heavy":
+            await self._cmd_stop_heavy(chat, who)
+            return
+        if tier:
+            await self.send("I only know /stop (the active pool member) and /stop heavy. "
+                            "Nothing was stopped.", to=chat)
+            return
 
         async def work() -> None:
             async with self._control:
@@ -1408,11 +1493,408 @@ class FoundryBot:
                     self.known[m.id] = m.state
             return (" Still running: " + ", ".join(m.name for m in running)
                     + ". /stop only stops the active member; /start makes a running "
-                    "member the active one.")
+                    "member the active one." + await self._heavy_running_note())
         if all(m.inst is not None or m.missing for m in members):
             self.state["running_count"] = 0
-            return " No pool member is running now."
+            return " No pool member is running now." + await self._heavy_running_note()
+        return await self._heavy_running_note()
+
+    # ---- the heavy tier -------------------------------------------------------------------
+    # One more instance (HEAVY_ID) with one model server, reached through
+    # its own tunnel. It is not part of the pool and may run next to a pool
+    # member; the only rule is that heavy itself is never started twice.
+
+    def heavy_ssh_settings(self) -> dict[str, str]:
+        v = load_values(self.cfg.env_file)
+        return {
+            "host": v.get("HEAVY_SSH_HOST", ""),
+            "port": v.get("HEAVY_SSH_PORT", ""),
+            "user": v.get("HEAVY_SSH_USER", "") or "root",
+            "key": (v.get("HEAVY_SSH_KEY", "") or v.get("VAST_SSH_KEY", "")
+                    or str(self.cfg.root / "keys" / "vast_key")),
+        }
+
+    def activate_heavy(self, member: Member) -> tuple[bool, str]:
+        """Write the heavy instance's SSH address to .env (the heavy tunnel
+        picks it up within seconds). Returns (changed, problem)."""
+        endpoint = ssh_endpoint(member.inst or {})
+        if endpoint is None:
+            return False, "Vast reports no SSH address for it"
+        host, port, _ = endpoint
+        try:
+            changed = update_env_file(self.cfg.env_file, {
+                "HEAVY_SSH_HOST": host, "HEAVY_SSH_PORT": str(port)})
+        except (OSError, ValueError) as exc:
+            return False, f"could not update .env ({exc})"
+        if changed:
+            log.info("heavy tunnel address is now %s port %s", host, port)
+        return changed, ""
+
+    async def heavy_server_state(self) -> str:
+        """The heavy model server, asked through the tunnel: "ok", "loading",
+        "no answer" or "HTTP <code>"."""
+        try:
+            reply = await self.http.get(self.cfg.heavy_url + "/health", timeout=5.0)
+        except httpx.HTTPError:
+            return "no answer"
+        if reply.status_code == 200:
+            return "ok"
+        if reply.status_code == 503:
+            return "loading"
+        if reply.status_code == 404:
+            # A server without /health: listing its models proves it answers.
+            headers = ({"Authorization": f"Bearer {self.cfg.heavy_key}"}
+                       if self.cfg.heavy_key else {})
+            try:
+                reply = await self.http.get(self.cfg.heavy_url + "/v1/models",
+                                            timeout=5.0, headers=headers)
+            except httpx.HTTPError:
+                return "no answer"
+            if reply.status_code == 200:
+                return "ok"
+        return f"HTTP {reply.status_code}"
+
+    async def heavy_watchdog(self) -> tuple[Optional[bool], str]:
+        """Ask the heavy instance whether its idle watchdog is running.
+        (True, its status line), (False, why not) or (None, why unknown)."""
+        ssh = self.heavy_ssh_settings()
+        program = find_ssh(self.cfg.ssh_bin)
+        if not ssh["host"] or not ssh["port"] or not program:
+            return None, "no SSH address or no ssh program"
+        args = self.ssh_args(program, ssh, self.cfg.heavy_watchdog_command)
+        code, out, err = await asyncio.to_thread(run_command, args, self.cfg.ssh_timeout)
+        line = next((l.strip() for l in out.splitlines() if l.startswith("watchdog:")), "")
+        if code == 0 and line.startswith("watchdog: running"):
+            return True, line
+        if line:
+            return False, line
+        if code in (126, 127) or "No such file" in out + err:
+            return False, "the watchdog is not installed on it"
+        problem = (err.strip().splitlines() or out.strip().splitlines() or ["no output"])[-1]
+        return None, problem[:200]
+
+    @staticmethod
+    def heavy_watchdog_text(running: Optional[bool], detail: str) -> str:
+        if running:
+            return "Idle " + detail + "."
+        if running is False:
+            return ("WARNING: no idle watchdog is running on it (" + detail + "). It will NOT "
+                    "stop itself. Send /stop heavy when you are done, and install the "
+                    "watchdog (heavy/README.md).")
+        return ("I could not check its idle watchdog (" + detail + "). /health heavy "
+                "tries again.")
+
+    async def _heavy_status_lines(self) -> list[str]:
+        if not self.cfg.heavy_id:
+            return []
+        m = await self.read_member(self.cfg.heavy_id)
+        row = f"Heavy: {m.name}: {m.describe()}"
+        if m.inst is not None:
+            row += f", {fmt_rate(m.rate)}"
+            if m.state != "running" and m.note() and m.intended == "running":
+                row += f" [{m.note()}]"
+        lines = [row]
+        if m.state == "running":
+            lines.append("Heavy server: " + await self.heavy_server_state())
+        if self._heavy_busy():
+            lines.append(f"A /{self.hop_kind} heavy is still in progress"
+                         + (f" (from {self.hop_by})." if self.shared and self.hop_by else "."))
+        return lines
+
+    async def _heavy_running_note(self) -> str:
+        """For the answer to a pool /stop: do not let it read as "everything
+        is off" while the heavy instance is still up."""
+        if not self.cfg.heavy_id:
+            return ""
+        m = await self.read_member(self.cfg.heavy_id)
+        if m.inst is not None and (m.state == "running" or m.intended == "running"):
+            return f" The heavy instance ({m.name}) is still up; /stop heavy stops it."
         return ""
+
+    async def _cmd_start_heavy(self, chat: int, who: str) -> None:
+        async def work() -> None:
+            async with self._control:
+                if not self.cfg.heavy_id:
+                    await self.send("/start heavy: no heavy instance is set up (HEAVY_ID in .env).",
+                                    to=chat)
+                    return
+                # One /start heavy at a time, whichever chat it comes from.
+                if self._heavy_busy("start"):
+                    await self.send(
+                        "Start of heavy already in progress, started by "
+                        + (self.hop_by or "an earlier /start heavy")
+                        + ". I will message you when it is up.", to=chat)
+                    return
+                if not self.cfg.vast_api_key:
+                    await self.send("/start heavy failed: VAST_API_KEY is not set in .env.", to=chat)
+                    return
+                self._heavy_cancel()
+                log.info("/start heavy from %s: instance %s", who, self.cfg.heavy_id)
+
+                async def sequence() -> None:
+                    await self.send(f"{who} sent /start heavy.", skip=chat)
+                    await self._heavy_start_sequence()
+                self._heavy_begin("start", sequence(), who)
+        await self._guarded("start heavy", chat, work)
+
+    async def _heavy_start_sequence(self) -> None:
+        began = time.monotonic()
+        heavy_id = self.cfg.heavy_id
+        m = await self.read_member(heavy_id)
+        if m.inst is None and not m.missing:
+            await asyncio.sleep(self.cfg.wait_interval)
+            m = await self.read_member(heavy_id)
+        if m.missing:
+            raise Abort(f"Heavy: instance {heavy_id} was not found on this Vast account. "
+                        "Check HEAVY_ID in .env.")
+        if m.inst is None:
+            # Starting blind could be a second start of the same instance.
+            raise Abort(f"Heavy: I cannot read the state of {m.name} ({m.error}). "
+                        "Nothing was started. Try /start heavy again.")
+        if m.state == "running":
+            await self._heavy_go_live(m, began, already=True)
+            return
+        if m.actual == "running" and m.intended == "stopped":
+            # Still shutting down: let that finish, then start it cleanly.
+            await self._ensure_stopped(heavy_id, send_stop=False, heavy=True)
+            m = await self.read_member(heavy_id)
+
+        if m.inst is not None and m.intended == "running":
+            # Someone (an earlier /start heavy, the console) already asked.
+            await self.send(f"Heavy: {m.name} is already starting; waiting for it.")
+        else:
+            await self.send(f"Heavy: starting {m.name}. I will message you when the model "
+                            "server answers.")
+            try:
+                await self.vast.set_state(heavy_id, "running")
+            except VastError as exc:
+                log.warning("/start heavy: start request failed: %s", exc)
+                await self.send(f"Heavy: {m.name} did not start: {exc}")
+                await self._ensure_stopped(heavy_id, heavy=True)
+                await self.send("Heavy: nothing is running, so nothing is billed for compute. "
+                                "Try /start heavy again later.")
+                return
+        log.info("/start heavy: waiting for %s to run", m.name)
+        started, why = await self._wait_running(heavy_id, self.cfg.heavy_start_timeout)
+        if started is None:
+            log.warning("/start heavy: %s: %s", m.name, why)
+            await self.send(f"Heavy: {m.name} did not start: {why}")
+            # Cancel the pending start, so it does not come up later with
+            # nobody waiting for it.
+            await self._ensure_stopped(heavy_id, heavy=True)
+            await self.send("Heavy: the start was cancelled. Nothing is running, so nothing "
+                            "is billed for compute. Try /start heavy again later.")
+            return
+        await self._heavy_go_live(started, began, already=False)
+
+    async def _heavy_go_live(self, member: Member, began: float, already: bool) -> None:
+        """The heavy instance is running: point its tunnel at it, wait for the
+        model server, and check that its idle watchdog is there."""
+        self.known[member.id] = "running"
+        self._save_state()
+
+        waited = time.monotonic()
+        while (expects_direct_ssh(member.inst or {})
+               and not (ssh_endpoint(member.inst or {}) or (None, 0, False))[2]
+               and time.monotonic() - waited < self.cfg.endpoint_wait):
+            await asyncio.sleep(self.cfg.wait_interval)
+            fresh = await self.read_member(member.id)
+            if fresh.inst is not None:
+                member = fresh
+        _, problem = self.activate_heavy(member)
+        if problem:
+            await self.send(
+                f"Heavy: {member.name} is running, but I cannot point the tunnel at it: "
+                f"{problem}. It keeps running and billing. Send /start heavy again in a "
+                "minute to retry, or /stop heavy to stop it.")
+            return
+
+        async def live(lead: str) -> None:
+            running, detail = await self.heavy_watchdog()
+            if running is not True:
+                log.warning("heavy watchdog check: %s", detail)
+            await self.send(f"Heavy: {member.name} {lead}: model server ok. "
+                            f"It costs {fmt_rate(member.rate)} until it stops. "
+                            + self.heavy_watchdog_text(running, detail))
+
+        state = await self.heavy_server_state()
+        if state == "ok":
+            took = fmt_duration(time.monotonic() - began)
+            await live("is already running and live" if already
+                       else f"is live ({took} after /start heavy)")
+            return
+        if already:
+            await self.send(f"Heavy: {member.name} is already running. Waiting for the tunnel "
+                            "and the model server.")
+        else:
+            await self.send(f"Heavy: {member.name} is running (took "
+                            f"{fmt_duration(time.monotonic() - began)}). Waiting for the "
+                            "tunnel and the model server.")
+
+        waited = time.monotonic()
+        checked = time.monotonic()
+        gone = 0
+        while time.monotonic() - waited < self.cfg.heavy_boot_timeout:
+            await asyncio.sleep(self.cfg.wait_interval)
+            state = await self.heavy_server_state()
+            if state == "ok":
+                await live(f"is live ({fmt_duration(time.monotonic() - began)} after /start heavy)")
+                return
+            if time.monotonic() - checked >= 3 * self.cfg.wait_interval:
+                checked = time.monotonic()
+                fresh = await self.read_member(member.id)
+                if fresh.inst is not None:
+                    gone = gone + 1 if fresh.state != "running" else 0
+                    if gone >= 2:
+                        self.known[member.id] = fresh.state or "stopped"
+                        self._save_state()
+                        await self.send(f"Heavy: {member.name} stopped again while the model "
+                                        f"was loading (now: {fresh.describe()}). Send "
+                                        "/start heavy to retry.")
+                        return
+        running, detail = await self.heavy_watchdog()
+        await self.send(
+            f"Heavy: {member.name} is running, but the model server does not answer after "
+            f"{fmt_duration(self.cfg.heavy_boot_timeout)} (last: {state}). It keeps running "
+            "and billing. /health heavy shows more; /stop heavy stops it. "
+            + self.heavy_watchdog_text(running, detail))
+
+    async def _cmd_stop_heavy(self, chat: int, who: str) -> None:
+        async def work() -> None:
+            async with self._control:
+                if not self.cfg.heavy_id:
+                    await self.send("/stop heavy: no heavy instance is set up (HEAVY_ID in .env).",
+                                    to=chat)
+                    return
+                heavy_id = self.cfg.heavy_id
+                for_others = f"{who} sent /stop heavy."
+                cancelled = self._heavy_busy("start")
+                if cancelled:
+                    for_others += (f" The /start heavy from {self.hop_by or 'earlier'} "
+                                   "was cancelled.")
+                    log.info("/stop heavy from %s cancels the /start heavy from %s",
+                             who, self.hop_by)
+                self._heavy_cancel()
+                told = False
+                try:
+                    m = await self.read_member(heavy_id)
+                    if m.missing:
+                        await self.send(f"Heavy: instance {heavy_id} was not found on this "
+                                        "Vast account. Check HEAVY_ID in .env.", to=chat)
+                        return
+                    if m.state == "stopped":
+                        await self.send(f"Heavy: {m.name} is already stopped.", to=chat)
+                        return
+                    # State unreadable or anything else: still send the stop.
+                    await self.vast.set_state(heavy_id, "stopped")
+                    log.info("/stop heavy from %s: stop requested for %s", who, self.name(heavy_id))
+                    self._heavy_begin("stop", self._heavy_stop_sequence(), who)
+                    text = (f"Heavy: stop requested for {self.name(heavy_id)}. I will confirm "
+                            "when it has stopped.")
+                    told = True
+                    await asyncio.gather(self.send(text, to=chat),
+                                         self.send(f"{for_others} {text}", skip=chat))
+                finally:
+                    if cancelled and not told:
+                        await self.send(for_others, skip=chat)
+        await self._guarded("stop heavy", chat, work)
+
+    async def _heavy_stop_sequence(self) -> None:
+        began = time.monotonic()
+        heavy_id = self.cfg.heavy_id
+        last = "no answer from Vast"
+        while time.monotonic() - began < self.cfg.stop_timeout:
+            await asyncio.sleep(self.cfg.wait_interval)
+            m = await self.read_member(heavy_id)
+            if m.inst is None and not m.missing:
+                continue
+            last = m.describe()
+            if m.missing or m.state == "stopped":
+                if not m.missing:
+                    self.known[heavy_id] = "stopped"
+                self._save_state()
+                await self.send(f"Heavy: {self.name(heavy_id)} has stopped (took "
+                                f"{fmt_duration(time.monotonic() - began)}). Its disk is "
+                                "still billed until the instance is destroyed.")
+                return
+        await self.send(
+            f"Heavy: {self.name(heavy_id)} has not confirmed the stop after "
+            f"{fmt_duration(self.cfg.stop_timeout)} (now: {last}). Check the Vast console; "
+            "treat it as still running.")
+
+    async def _cmd_health_heavy(self, chat: int) -> None:
+        async def work() -> None:
+            if not self.cfg.heavy_id:
+                await self.send("/health heavy: no heavy instance is set up (HEAVY_ID in .env).",
+                                to=chat)
+                return
+            m = await self.read_member(self.cfg.heavy_id)
+            if m.inst is not None and m.state != "running":
+                await self.send(f"Heavy: {m.name} is {m.describe()}, so there is nothing to "
+                                "check. /start heavy brings it up.", to=chat)
+                return
+            if m.inst is None:
+                log.warning("/health heavy: could not read the instance state (%s)", m.error)
+            state = await self.heavy_server_state()
+            running, detail = await self.heavy_watchdog()
+            lines = [f"Heavy: {m.name}",
+                     f"model server: {state} (through the tunnel, {self.cfg.heavy_url})"]
+            if running:
+                lines.append(detail)
+            else:
+                lines.append(self.heavy_watchdog_text(running, detail))
+            await self.send("\n".join(lines), to=chat)
+        await self._guarded("health heavy", chat, work)
+
+    async def heavy_tick(self) -> None:
+        """Passive monitoring of the heavy instance: announce when it starts
+        or stops by itself, and keep its running time for the daily line."""
+        heavy_id = self.cfg.heavy_id
+        if not heavy_id or not self.cfg.vast_api_key:
+            return
+        m = await self.read_member(heavy_id)
+        if m.inst is None:
+            if not m.missing or self.known.get(heavy_id) != "missing":
+                log.warning("monitor: heavy %s: %s", m.name, m.error)
+            if m.missing:
+                self.known[heavy_id] = "missing"
+            return
+        now = time.time()
+        last_at = self.state.get("heavy_seen_at")
+        if self.state.get("heavy_seen_running") and isinstance(last_at, (int, float)):
+            elapsed = now - last_at
+            if 0 < elapsed <= 3 * self.cfg.poll_interval + 5:   # skip gaps while the bot was down
+                self.state["heavy_run_seconds"] = self.state.get("heavy_run_seconds", 0.0) + elapsed
+                rate = self.state.get("heavy_rate")
+                if isinstance(rate, (int, float)):
+                    self.state["heavy_run_cost"] = (self.state.get("heavy_run_cost", 0.0)
+                                                    + elapsed / 3600.0 * rate)
+        self.state["heavy_seen_at"] = now
+        self.state["heavy_seen_running"] = m.state == "running"
+        if m.state == "running" and m.rate is not None:
+            self.state["heavy_rate"] = m.rate
+
+        state, previous = m.state, self.known.get(heavy_id)
+        if self._heavy_busy() or not state or state == previous:
+            self._save_state()          # a /start heavy or /stop heavy reports for itself
+            return
+        if previous in (None, "missing"):
+            log.info("monitor: heavy %s is %s", m.name, state)      # first look: not a change
+            self.known[heavy_id] = state
+            self._save_state()
+            return
+        log.info("monitor: heavy %s changed %s -> %s", m.name, previous, state)
+        lines = ["Heavy: " + self._change_text(m, previous, state)]
+        if state == "running":
+            # It came up outside the bot (console): point the tunnel at it.
+            changed, problem = self.activate_heavy(m)
+            if problem:
+                lines.append(f"I could not point the heavy tunnel at it: {problem}.")
+            elif changed:
+                lines.append("The heavy tunnel now points at it.")
+        if await self.send("\n".join(lines)):
+            self.known[heavy_id] = state        # else: try again next round
+        self._save_state()
 
     # ---- /health ---------------------------------------------------------------------------
 
@@ -1427,8 +1909,27 @@ class FoundryBot:
             "key": v.get("VAST_SSH_KEY", "") or str(self.cfg.root / "keys" / "vast_key"),
         }
 
+    def ssh_args(self, program: str, ssh: dict[str, str], command: str) -> list[str]:
+        """An ssh command line that cannot prompt (the bot has no console)."""
+        return [
+            program,
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"UserKnownHostsFile={self.cfg.root / 'keys' / 'known_hosts'}",
+            "-i", ssh["key"], "-p", ssh["port"], f"{ssh['user']}@{ssh['host']}",
+            command,
+        ]
+
     async def cmd_health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat.id
+        tier = self._tier(context)
+        if tier == "heavy":
+            await self._cmd_health_heavy(chat)
+            return
+        if tier:
+            await self.send("I only know /health (the active pool member) and /health heavy.",
+                            to=chat)
+            return
 
         async def send(text: str) -> None:
             await self.send(text, to=chat)
@@ -1453,14 +1954,7 @@ class FoundryBot:
             if not program:
                 await send("/health failed: ssh.exe not found on this machine.")
                 return
-            args = [
-                program,
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "IdentitiesOnly=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", f"UserKnownHostsFile={self.cfg.root / 'keys' / 'known_hosts'}",
-                "-i", ssh["key"], "-p", ssh["port"], f"{ssh['user']}@{ssh['host']}",
-                self.cfg.health_command,
-            ]
+            args = self.ssh_args(program, ssh, self.cfg.health_command)
             code, out, err = await asyncio.to_thread(run_command, args, self.cfg.ssh_timeout)
             summary = format_health(out)
             if summary:
@@ -1479,12 +1973,13 @@ class FoundryBot:
 
     async def monitor_loop(self) -> None:
         while True:
-            try:
-                await self.monitor_tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("monitor: unexpected error (continuing)")
+            for tick in (self.heavy_tick, self.monitor_tick):
+                try:
+                    await tick()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("monitor: unexpected error (continuing)")
             await asyncio.sleep(self.cfg.poll_interval)
 
     async def monitor_tick(self) -> None:
@@ -1590,7 +2085,8 @@ class FoundryBot:
             return
         if last is None:
             # First day: only remember where we start, report from tomorrow.
-            self.state.update(daily_date=today, run_seconds=0.0, run_cost=0.0)
+            self.state.update(daily_date=today, run_seconds=0.0, run_cost=0.0,
+                              heavy_run_seconds=0.0, heavy_run_cost=0.0)
             try:
                 self.state["daily_credit"] = await self.vast.credit()
             except VastError:
@@ -1614,6 +2110,13 @@ class FoundryBot:
             text += " Running now: " + ", ".join(m.name for m in running) + "."
         else:
             text += " Nothing is running now."
+        if self.cfg.heavy_id:
+            heavy_ran = float(self.state.get("heavy_run_seconds", 0.0))
+            text += f" Heavy ran {fmt_hours(heavy_ran)}"
+            heavy_cost = self.state.get("heavy_run_cost")
+            if heavy_ran >= 60 and isinstance(heavy_cost, (int, float)):
+                text += f", roughly ${heavy_cost:.2f}"
+            text += "; it is running now." if self.state.get("heavy_seen_running") else "."
         if credit is not None:
             text += f" Vast credit: ${credit:.2f}"
             before = self.state.get("daily_credit")
@@ -1621,7 +2124,8 @@ class FoundryBot:
                 text += f" ({credit - before:+.2f} since the last report)"
             text += "."
         if await self.send(text):
-            self.state.update(daily_date=today, run_seconds=0.0, run_cost=0.0)
+            self.state.update(daily_date=today, run_seconds=0.0, run_cost=0.0,
+                              heavy_run_seconds=0.0, heavy_run_cost=0.0)
             if credit is not None:
                 self.state["daily_credit"] = credit
             self._save_state()
@@ -1661,17 +2165,20 @@ class FoundryBot:
                              "s" if self.shared else "",
                              ", ".join(str(c) for c in self.cfg.chat_ids),
                              ", ".join(self.pool_ids()) or "empty")
+                    if self.cfg.heavy_id:
+                        log.info("heavy instance: %s (tunnel end %s)",
+                                 self.cfg.heavy_id, self.cfg.heavy_url)
                     await self._publish_commands()
                     monitor = asyncio.create_task(self.monitor_loop())
                 await stop.wait()
                 log.info("stopping")
-                for task in (monitor, self.op):
+                for task in (monitor, self.op, self.hop):
                     if task is not None and not task.done():
                         task.cancel()
                 await self.app.updater.stop()
                 await self.app.stop()
         finally:
-            for task in (monitor, self.op):
+            for task in (monitor, self.op, self.hop):
                 if task is not None and not task.done():
                     task.cancel()
             await self.http.aclose()

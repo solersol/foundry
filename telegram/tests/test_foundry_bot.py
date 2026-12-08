@@ -45,6 +45,9 @@ OTHER = 5151       # a second authorised chat (only in the multi-chat tests)
 STRANGER = 9999
 
 A, B, C = "101", "202", "303"      # pool members, in priority order
+H = "909"                          # the heavy instance (only in the heavy tests)
+HEAVY_KEY = "heavy-server-key-0123456789"
+WATCHDOG_OK = "watchdog: running (pid 4321) - idle 0s of 1500s\n"
 
 HEALTH_OUTPUT = """\
 ROLE    PORT  PROCESS      HEALTH     CONTEXT
@@ -94,6 +97,10 @@ class World:
             B: make_instance(B, "beta", 0.40, 22),
             C: make_instance(C, "gamma", 0.50, 33),
         }
+        self.not_pool: set[str] = set()             # instances that are not pool members
+        self.heavy_health = 200                     # /health of the heavy model server
+        self.heavy_models = 200                     # its /v1/models (with the right key)
+        self.heavy_auth: list[str] = []
         self.puts: list[tuple[str, str]] = []       # (instance id, requested state)
         self.vast_fail: int | None = None           # HTTP status for every Vast call
         self.most_wanted = 0                        # most instances up or coming up at once
@@ -123,8 +130,8 @@ class World:
                          if up else {})
 
     def _count(self) -> None:
-        wanted = sum(1 for i in self.instances.values()
-                     if i["actual_status"] == "running" or i["intended_status"] == "running")
+        wanted = sum(1 for key, i in self.instances.items() if key not in self.not_pool
+                     and (i["actual_status"] == "running" or i["intended_status"] == "running"))
         self.most_wanted = max(self.most_wanted, wanted)
 
     def push(self, chat_id: int, text: str, edited: bool = False,
@@ -215,6 +222,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/health/"):
             return self._reply(w.health[path.rsplit("/", 1)[1]], {"status": "x"})
+
+        if path == "/heavy/health":
+            return self._reply(w.heavy_health, {"status": "x"})
+        if path == "/heavy/v1/models":
+            with w.lock:
+                w.heavy_auth.append(self.headers.get("Authorization") or "")
+            if self.headers.get("Authorization") != f"Bearer {HEAVY_KEY}":
+                return self._reply(401, {"error": "bad key"})
+            return self._reply(w.heavy_models, {"data": [{"id": "heavy"}]})
 
         self._reply(404, {"error": "no such path"})
 
@@ -317,11 +333,19 @@ def start_server(world: World) -> tuple[ThreadingHTTPServer, str]:
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
-def write_fake_ssh(folder: Path, output: str, exit_code: int = 1) -> str:
-    """Stands in for ssh.exe: records its arguments, prints canned output."""
+def write_fake_ssh(folder: Path, output: str, exit_code: int = 1,
+                   watchdog: tuple[str, int, str] = (WATCHDOG_OK, 0, "")) -> str:
+    """Stands in for ssh.exe: records its arguments, prints canned output.
+    A command that asks for the heavy watchdog gets `watchdog` instead:
+    (stdout, exit code, stderr)."""
     script = folder / "fake-ssh.py"
     script.write_text(
         "import sys, pathlib\n"
+        "if 'heavy-watchdog' in sys.argv[-1]:\n"
+        f"    pathlib.Path({str(folder / 'ssh-heavy-args.txt')!r}).write_text('\\n'.join(sys.argv[1:]))\n"
+        f"    sys.stdout.write({watchdog[0]!r})\n"
+        f"    sys.stderr.write({watchdog[2]!r})\n"
+        f"    sys.exit({watchdog[1]})\n"
         f"pathlib.Path({str(folder / 'ssh-args.txt')!r}).write_text('\\n'.join(sys.argv[1:]))\n"
         f"sys.stdout.write({output!r})\n"
         f"sys.exit({exit_code})\n")
@@ -435,6 +459,26 @@ class EnvFileTests(unittest.TestCase):
                     os.environ.update(saved)
             self.assertEqual(cfg.chat_ids, ids, line)
             self.assertEqual(bool(cfg.chat_id_problem), problem, line)
+
+    def test_heavy_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text(
+                "TELEGRAM_BOT_TOKEN=1:a\nHEAVY_ID=909\nHEAVY_KEY=hk-secret\n"
+                "HEAVY_LOCAL_PORT=8010\nHEAVY_START_TIMEOUT=120\nHEAVY_BOOT_TIMEOUT=900\n")
+            saved = without_foundry_env()
+            try:
+                cfg = fb.Config.load(root)
+                (root / ".env").write_text("TELEGRAM_BOT_TOKEN=1:a\nHEAVY_ID=${HEAVY_ID}\n")
+                plain = fb.Config.load(root)
+            finally:
+                os.environ.update(saved)
+        self.assertEqual(cfg.heavy_id, "909")
+        self.assertEqual(cfg.heavy_url, "http://127.0.0.1:8010")
+        self.assertEqual((cfg.heavy_start_timeout, cfg.heavy_boot_timeout), (120.0, 900.0))
+        self.assertIn("hk-secret", cfg.secrets(), "the heavy key is kept out of the log too")
+        self.assertEqual(plain.heavy_id, "", "an unfilled placeholder means: no heavy tier")
+        self.assertEqual(plain.heavy_url, "http://127.0.0.1:8000")
 
     def test_parse_pool(self) -> None:
         self.assertEqual(fb.parse_pool("101, 202,303"), ["101", "202", "303"])
@@ -607,12 +651,17 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
     active = A                          # VAST_ID in .env
     running_at_start: tuple[str, ...] = ()
     start_timeout = 0.5
+    heavy = ""                          # HEAVY_ID; "" = no heavy tier
+    watchdog: tuple[str, int, str] = (WATCHDOG_OK, 0, "")
 
     ENV_HEAD = ("# test settings\r\nPOD_KEY=pod-key\r\nVAST_SSH_IP=203.0.113.7\r\n"
                 "VAST_SSH_PORT=41022\r\nVAST_SSH_KEY=/keys/vast_key\r\n")
 
     async def asyncSetUp(self) -> None:
         self.world = World()
+        if self.heavy:
+            self.world.instances[self.heavy] = make_instance(self.heavy, "heavy2x", 1.20, 44)
+            self.world.not_pool.add(self.heavy)
         for instance_id in self.running_at_start:
             self.world.run(instance_id)
         self.prepare_world()
@@ -625,7 +674,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
             env += f"VAST_POOL={self.pool}\r\n"
         (root / ".env").write_bytes(env.encode())
         self.root = root
-        self.ssh = write_fake_ssh(root, HEALTH_OUTPUT)
+        self.ssh = write_fake_ssh(root, HEALTH_OUTPUT, watchdog=self.watchdog)
         self.saved_env = without_foundry_env()
         self.cfg = fb.Config(
             root=root, env_file=root / ".env", log_dir=root / "logs",
@@ -636,7 +685,9 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
             poll_interval=0.15, wait_interval=0.04, api_gap=0.0,
             start_timeout=self.start_timeout, stop_timeout=0.8, servers_timeout=1.0,
             endpoint_wait=0.3, daily_cost=self.daily_cost, daily_cost_time=(0, 0),
-            ssh_bin=self.ssh, ssh_timeout=10, telegram_api_base=self.base)
+            ssh_bin=self.ssh, ssh_timeout=10, telegram_api_base=self.base,
+            heavy_id=self.heavy, heavy_key=HEAVY_KEY, heavy_url=self.base + "/heavy",
+            heavy_start_timeout=self.start_timeout, heavy_boot_timeout=1.0)
         if self.initial_state is not None:
             self.cfg.state_file.write_text(json.dumps(self.initial_state))
         for chat, text in self.queued_before_start:
@@ -718,6 +769,20 @@ class BasicCommandTests(BotTestCase):
         for command in ("/status", "/start", "/stop", "/health", "/who", "/help"):
             self.assertIn(command, reply)
         self.assertEqual(self.world.sent[0]["chat_id"], ME)
+
+    async def test_heavy_commands_without_a_heavy_instance(self) -> None:
+        for command in ("/start heavy", "/stop heavy", "/health heavy"):
+            self.assertIn("no heavy instance is set up", await self.ask(command))
+        self.assertNotIn("Heavy", await self.ask("/status"))
+        self.assertEqual(self.world.puts, [])
+
+    async def test_a_word_after_a_command_never_falls_back_to_the_pool(self) -> None:
+        self.assertIn("I only know /start (the pool) and /start heavy",
+                      await self.ask("/start heavyy"))
+        self.assertIn("Nothing was stopped", await self.ask("/stop all"))
+        self.assertIn("I only know /health", await self.ask("/health everything"))
+        await self.quiet(0.3)
+        self.assertEqual(self.world.puts, [])
 
     async def test_who_with_one_chat(self) -> None:
         reply = await self.ask("/who")
@@ -1483,6 +1548,364 @@ class GroupChatTests(BotTestCase):
         self.assertEqual(self.world.puts, [(A, "running")])
 
 
+class HeavyTests(BotTestCase):
+    """HEAVY_ID set: a second instance next to the pool."""
+    heavy = H
+
+    async def heavy_seen(self) -> None:
+        await self.first_look()
+        await self.until(lambda: H in self.bot.known, "the monitor's first look at heavy")
+
+    async def test_status_shows_both(self) -> None:
+        reply = await self.ask("/status")
+        lines = reply.splitlines()
+        self.assertEqual(lines[0], "Pool: 3 members, active: alpha (101)")
+        self.assertEqual(lines[1], "* alpha (101): stopped, $0.450/h")
+        self.assertIn("Heavy: heavy2x (909): stopped, $1.200/h", lines)
+        self.assertGreater(lines.index("Heavy: heavy2x (909): stopped, $1.200/h"),
+                           lines.index("Stack: reachable (proxy lists brain, vision, fast)"))
+        self.assertNotIn("Heavy server", reply, "nothing to ask while it is stopped")
+        self.world.run(H)
+        self.world.heavy_health = 503
+        reply = await self.ask("/status")
+        self.assertIn("Heavy: heavy2x (909): running, $1.200/h\nHeavy server: loading", reply)
+
+    async def test_start_heavy_goes_live(self) -> None:
+        first = await self.ask("/start heavy")
+        self.assertEqual(first, "Heavy: starting heavy2x (909). I will message you when the "
+                                "model server answers.")
+        live = await self.message("Heavy: heavy2x (909) is live")
+        self.assertIn("after /start heavy): model server ok. It costs $1.200/h until it stops. "
+                      "Idle watchdog: running (pid 4321) - idle 0s of 1500s.", live)
+        self.assertEqual(self.world.puts, [(H, "running")])
+        env = self.env()
+        self.assertEqual((env["HEAVY_SSH_HOST"], env["HEAVY_SSH_PORT"]), ("198.51.100.44", "40044"))
+        self.assertEqual((env["VAST_ID"], env["VAST_SSH_IP"], env["VAST_SSH_PORT"]),
+                         (A, "203.0.113.7", "41022"), "the pool's lines are not touched")
+        args = (self.root / "ssh-heavy-args.txt").read_text().splitlines()
+        self.assertEqual(args[-2:], ["root@198.51.100.44", "bash /workspace/heavy-watchdog.sh --status"])
+        self.assertEqual(args[args.index("-p") + 1], "40044")
+        self.assertEqual(args[args.index("-i") + 1], "/keys/vast_key", "falls back to the pool's key")
+        await self.quiet(0.4)
+        self.assertFalse(self.said("is now RUNNING"), "the monitor does not announce it again")
+
+    async def test_heavy_and_a_pool_member_may_run_together(self) -> None:
+        await self.ask("/start heavy")
+        await self.ask("/start")
+        await self.message("Heavy: heavy2x (909) is live")
+        await self.message("alpha (101) is live")
+        await self.quiet(0.5)
+        self.assertEqual(sorted(self.world.puts), [(A, "running"), (H, "running")])
+        self.assertFalse(self.said("running at once"), "this is allowed: no warning")
+        self.assertEqual(self.world.most_wanted, 1, "still only one POOL member")
+        reply = await self.ask("/status")
+        self.assertIn("* alpha (101): running", reply)
+        self.assertIn("Heavy: heavy2x (909): running", reply)
+        self.assertIn("Heavy server: ok", reply)
+
+    async def test_both_starts_can_be_in_progress_at_once(self) -> None:
+        self.world.health = {"brain": 503, "vision": 503, "fast": 503}
+        self.world.heavy_health = 503
+        await self.ask("/start")
+        await self.ask("/start heavy")
+        await self.message("Heavy: heavy2x (909) is running (took")
+        await self.message("alpha (101) is running (took")
+        reply = await self.ask("/status")
+        self.assertIn("A /start is still in progress.", reply)
+        self.assertIn("A /start heavy is still in progress.", reply)
+
+    async def test_start_heavy_twice_starts_it_once(self) -> None:
+        self.world.heavy_health = 503
+        await self.ask("/start heavy")
+        self.assertEqual(await self.ask("/start heavy"),
+                         "Start of heavy already in progress, started by Tester (4242). "
+                         "I will message you when it is up.")
+        await self.quiet(0.3)
+        self.assertEqual(self.world.puts, [(H, "running")])
+
+    async def test_two_heavy_starts_at_the_same_moment(self) -> None:
+        self.world.heavy_health = 503
+        self.world.push(ME, "/start heavy")
+        self.world.push(ME, "/start heavy")
+        await self.message("Start of heavy already in progress")
+        await self.message("Heavy: heavy2x (909) is running (took")
+        self.assertEqual(self.world.puts, [(H, "running")])
+
+    async def test_running_heavy_is_adopted_not_restarted(self) -> None:
+        self.world.run(H)
+        reply = await self.ask("/start heavy")
+        self.assertIn("Heavy: heavy2x (909) is already running and live: model server ok", reply)
+        self.assertEqual(self.world.puts, [])
+        self.assertEqual(self.env()["HEAVY_SSH_PORT"], "40044", "the address is refreshed")
+
+    async def test_a_pending_start_is_waited_for(self) -> None:
+        self.world.set(H, "loading", "running")         # started in the console a moment ago
+        self.cfg.heavy_start_timeout = 5.0
+        reply = await self.ask("/start heavy")
+        self.assertEqual(reply, "Heavy: heavy2x (909) is already starting; waiting for it.")
+        self.world.run(H)
+        await self.message("Heavy: heavy2x (909) is live")
+        self.assertEqual(self.world.puts, [], "no second start request")
+
+    async def test_heavy_that_cannot_start_is_cancelled(self) -> None:
+        self.world.instances[H]["_on_start"] = "stuck"
+        await self.ask("/start heavy")
+        text = await self.message("Heavy: heavy2x (909) did not start: not running after")
+        self.assertIn("Its GPU is probably rented to someone else", text)
+        await self.message("Heavy: the start was cancelled.")
+        self.assertEqual(self.world.puts, [(H, "running"), (H, "stopped")])
+        self.assertEqual(self.world.instances[H]["intended_status"], "stopped")
+        self.assertFalse(self.bot._heavy_busy())
+        self.assertEqual([p for p in self.world.puts if p[0] != H], [], "the pool is not involved")
+
+    async def test_refused_start(self) -> None:
+        self.world.instances[H]["_on_start"] = "refuse"
+        await self.ask("/start heavy")
+        await self.message("Heavy: heavy2x (909) did not start: resources_unavailable")
+        await self.message("Heavy: nothing is running")
+
+    async def test_unreadable_state_starts_nothing(self) -> None:
+        self.world.instances[H]["_fail"] = 500
+        reply = await self.ask("/start heavy")
+        self.assertIn("Heavy: I cannot read the state of", reply)
+        self.assertIn("Nothing was started", reply)
+        self.assertEqual(self.world.puts, [])
+
+    async def test_cancel_that_cannot_be_confirmed(self) -> None:
+        self.world.instances[H]["_on_start"] = "stuck"
+        self.world.instances[H]["_on_stop"] = "ignore"
+        await self.ask("/start heavy")
+        text = await self.message("Heavy: I could not confirm that heavy2x (909) is stopped")
+        self.assertIn("/stop heavy asks it to stop again", text)
+
+    async def test_model_server_never_answers(self) -> None:
+        self.world.heavy_health = 503
+        await self.ask("/start heavy")
+        text = await self.message("the model server does not answer after")
+        self.assertIn("(last: loading)", text)
+        self.assertIn("It keeps running and billing", text)
+        self.assertIn("Idle watchdog: running", text)
+        self.assertEqual(self.world.puts, [(H, "running")], "it is not stopped unasked")
+
+    async def test_heavy_dies_while_loading(self) -> None:
+        self.cfg.heavy_boot_timeout = 5.0
+        self.world.heavy_health = 503
+        await self.ask("/start heavy")
+        await self.message("Waiting for the tunnel and the model server")
+        self.world.set(H, "exited", "stopped")
+        await self.message("Heavy: heavy2x (909) stopped again while the model was loading")
+
+    async def test_a_server_without_health_endpoint(self) -> None:
+        self.world.heavy_health = 404
+        await self.ask("/start heavy")
+        await self.message("Heavy: heavy2x (909) is live")
+        self.assertIn(f"Bearer {HEAVY_KEY}", self.world.heavy_auth)
+        self.world.heavy_models = 500
+        self.assertIn("Heavy server: HTTP 500", await self.ask("/status"))
+
+    async def test_no_address_from_vast(self) -> None:
+        inst = self.world.instances[H]
+        inst["_direct_port"] = 0
+        inst["ssh_host"] = ""
+        await self.ask("/start heavy")
+        text = await self.message("I cannot point the tunnel at it")
+        self.assertIn("/stop heavy", text)
+        self.assertNotIn("HEAVY_SSH_HOST", self.env())
+
+    async def test_stop_heavy(self) -> None:
+        self.world.run(H)
+        self.world.run(A)
+        await self.heavy_seen()
+        first = await self.ask("/stop heavy")
+        self.assertEqual(first, "Heavy: stop requested for heavy2x (909). I will confirm when "
+                                "it has stopped.")
+        done = await self.message("Heavy: heavy2x (909) has stopped (took")
+        self.assertIn("Its disk is still billed", done)
+        self.assertEqual(self.world.puts, [(H, "stopped")], "the pool member keeps running")
+        await self.quiet(0.4)
+        self.assertFalse(self.said("is now STOPPED"), "the monitor does not announce it again")
+        self.assertFalse(self.said("No pool member is running"))
+
+    async def test_stop_heavy_when_already_stopped(self) -> None:
+        self.assertEqual(await self.ask("/stop heavy"), "Heavy: heavy2x (909) is already stopped.")
+        self.assertEqual(self.world.puts, [])
+
+    async def test_stop_heavy_cancels_start_heavy(self) -> None:
+        self.world.instances[H]["_on_start"] = "stuck"
+        self.cfg.heavy_start_timeout = 30.0
+        await self.ask("/start heavy")
+        await self.until(lambda: (H, "running") in self.world.puts, "the start request")
+        reply = await self.ask("/stop heavy")
+        self.assertIn("Heavy: stop requested for heavy2x (909)", reply)
+        await self.message("Heavy: heavy2x (909) has stopped (took")
+        await self.quiet(0.5)
+        self.assertEqual(self.world.puts, [(H, "running"), (H, "stopped")])
+        self.assertFalse(self.said("did not start"), "the cancelled /start heavy says no more")
+
+    async def test_stop_not_confirmed(self) -> None:
+        self.world.run(H)
+        self.world.instances[H]["_on_stop"] = "ignore"
+        await self.ask("/stop heavy")
+        text = await self.message("Heavy: heavy2x (909) has not confirmed the stop")
+        self.assertIn("treat it as still running", text)
+
+    async def test_pool_stop_leaves_heavy_alone_and_says_so(self) -> None:
+        self.world.run(A)
+        self.world.run(H)
+        await self.heavy_seen()
+        await self.ask("/stop")
+        done = await self.message("alpha (101) has stopped (took")
+        self.assertIn("No pool member is running now. The heavy instance (heavy2x (909)) is "
+                      "still up; /stop heavy stops it.", done)
+        self.assertEqual(self.world.puts, [(A, "stopped")])
+        self.assertEqual(self.world.instances[H]["actual_status"], "running")
+
+    async def test_pool_start_never_starts_heavy(self) -> None:
+        for member in (A, B, C):
+            self.world.instances[member]["_on_start"] = "refuse"
+        await self.ask("/start")
+        text = await self.message("No pool member could be started")
+        self.assertNotIn("heavy2x", text)
+        self.assertNotIn((H, "running"), self.world.puts)
+
+    async def test_health_heavy(self) -> None:
+        self.assertIn("so there is nothing to check. /start heavy brings it up.",
+                      await self.ask("/health heavy"))
+        self.world.run(H)
+        await self.ask("/start heavy")                  # writes the address
+        await self.message("is already running and live")
+        reply = await self.ask("/health heavy")
+        self.assertEqual(reply.splitlines()[0], "Heavy: heavy2x (909)")
+        self.assertIn("model server: ok (through the tunnel, ", reply)
+        self.assertEqual(reply.splitlines()[2], "watchdog: running (pid 4321) - idle 0s of 1500s")
+
+    async def test_monitor_announces_heavy_changes(self) -> None:
+        await self.heavy_seen()
+        self.assertEqual(self.world.sent, [], "the first observation is not a change")
+        self.world.run(H)
+        await self.until(lambda: len(self.world.sent) == 1, "running announced")
+        self.assertEqual(self.world.texts()[0],
+                         "Heavy: heavy2x (909) is now RUNNING (was stopped). It costs $1.200/h "
+                         "until it stops.\nThe heavy tunnel now points at it.")
+        self.assertEqual(self.env()["HEAVY_SSH_HOST"], "198.51.100.44")
+        self.world.set(H, "exited", "stopped")
+        await self.until(lambda: len(self.world.sent) == 2, "stopped announced")
+        self.assertEqual(self.world.texts()[1],
+                         "Heavy: heavy2x (909) is now STOPPED (was running). If you did not "
+                         "stop it, the idle watchdog did.")
+        await self.quiet(0.5)
+        self.assertEqual(len(self.world.sent), 2, "no repeats, and no word about the pool")
+
+    async def test_heavy_running_time_is_counted(self) -> None:
+        self.world.run(H)
+        await self.until(lambda: self.bot.state.get("heavy_run_seconds", 0) > 0.3, "time accumulates")
+        self.assertEqual(self.bot.state["heavy_rate"], 1.20)
+        self.assertGreater(self.bot.state["heavy_run_cost"], 0)
+        self.assertEqual(self.bot.state.get("run_seconds", 0.0), 0.0, "not counted as pool time")
+
+    async def test_secrets_never_reach_the_log(self) -> None:
+        self.world.heavy_health = 404                   # makes the bot use the heavy key
+        await self.ask("/start heavy")
+        await self.message("Heavy: heavy2x (909) is live")
+        await self.ask("/health heavy")
+        logged = self.log_path.read_text()
+        for secret in (TOKEN, VAST_KEY, MASTER_KEY, HEAVY_KEY):
+            self.assertNotIn(secret, logged)
+            for text in self.world.texts():
+                self.assertNotIn(secret, text)
+
+
+class HeavyNoWatchdogTests(BotTestCase):
+    heavy = H
+    watchdog = ("watchdog: NOT RUNNING - this instance will not stop itself when idle\n", 1, "")
+
+    async def test_a_missing_watchdog_is_said_loudly(self) -> None:
+        await self.ask("/start heavy")
+        live = await self.message("Heavy: heavy2x (909) is live")
+        self.assertIn("WARNING: no idle watchdog is running on it", live)
+        self.assertIn("It will NOT stop itself. Send /stop heavy when you are done", live)
+        reply = await self.ask("/health heavy")
+        self.assertIn("WARNING: no idle watchdog is running on it", reply)
+
+
+class HeavyWatchdogNotInstalledTests(BotTestCase):
+    heavy = H
+    watchdog = ("", 127, "bash: /workspace/heavy-watchdog.sh: No such file or directory\n")
+
+    async def test_not_installed(self) -> None:
+        await self.ask("/start heavy")
+        live = await self.message("Heavy: heavy2x (909) is live")
+        self.assertIn("WARNING: no idle watchdog is running on it (the watchdog is not "
+                      "installed on it)", live)
+
+
+class HeavyWatchdogUnknownTests(BotTestCase):
+    heavy = H
+    watchdog = ("", 255, "ssh: connect to host 198.51.100.44 port 40044: Connection refused\n")
+
+    async def test_ssh_failure_is_not_reported_as_a_missing_watchdog(self) -> None:
+        await self.ask("/start heavy")
+        live = await self.message("Heavy: heavy2x (909) is live")
+        self.assertIn("I could not check its idle watchdog (ssh: connect to host", live)
+        self.assertNotIn("WARNING: no idle watchdog", live)
+
+
+class HeavyInPoolListTests(BotTestCase):
+    """HEAVY_ID typed into VAST_POOL by mistake: it is still not a pool member."""
+    heavy = H
+    pool = f"{A},{H}"
+
+    async def test_heavy_is_kept_out_of_the_pool(self) -> None:
+        self.assertEqual(self.bot.pool_ids(), [A])
+        reply = await self.ask("/status")
+        self.assertTrue(reply.startswith("Pool: 1 member, active: alpha (101)\n"), reply)
+        self.assertEqual(reply.count("heavy2x (909)"), 1)
+        self.world.instances[A]["_on_start"] = "refuse"
+        await self.ask("/start")
+        await self.message("No pool member could be started")
+        self.assertNotIn((H, "running"), self.world.puts, "failover must not reach heavy")
+
+
+class HeavyTwoChatTests(BotTestCase):
+    heavy = H
+    chat_ids = (ME, OTHER)
+
+    async def test_heavy_is_shared_too(self) -> None:
+        self.world.heavy_health = 503
+        self.world.push(OTHER, "/start heavy")
+        await self.until(lambda: any("Waiting for the tunnel" in t for t in self.world.texts(ME)),
+                         "progress reaches the other chat")
+        self.assertEqual(self.world.texts(ME)[0], "Second Person (5151) sent /start heavy.")
+        reply = await self.ask("/start heavy", chat=ME)
+        self.assertEqual(reply, "Start of heavy already in progress, started by Second Person "
+                                "(5151). I will message you when it is up.")
+        self.assertIn("A /start heavy is still in progress (from Second Person (5151)).",
+                      await self.ask("/status", chat=ME))
+        self.world.push(ME, "/stop heavy")
+        await self.until(lambda: any("The /start heavy from Second Person (5151) was cancelled."
+                                     in t for t in self.world.texts(OTHER)), "the other is told")
+        await self.until(lambda: all(any("Heavy: heavy2x (909) has stopped" in t
+                                         for t in self.world.texts(c)) for c in (ME, OTHER)),
+                         "both get the confirmation")
+        self.assertEqual(self.world.puts, [(H, "running"), (H, "stopped")])
+
+
+class HeavyDailyCostTests(BotTestCase):
+    heavy = H
+    daily_cost = True
+    initial_state = dict(DailyCostTests.initial_state, heavy_run_seconds=3600.0, heavy_run_cost=1.2)
+
+    async def test_daily_line_includes_heavy(self) -> None:
+        await self.until(lambda: len(self.world.sent) == 1, "the daily line")
+        self.assertEqual(
+            self.world.texts()[0],
+            "Daily cost: the pool ran about 2.5 h since the last report, roughly $1.12 at "
+            "$0.450/h. Nothing is running now. Heavy ran about 1.0 h, roughly $1.20. "
+            "Vast credit: $25.00 (-2.50 since the last report).")
+        saved = json.loads(self.cfg.state_file.read_text())
+        self.assertLess(saved["heavy_run_seconds"], 1.0, "the tally starts again")
+
+
 class VastClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.world = World()
@@ -1671,6 +2094,25 @@ class MainTests(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual([m["chat_id"] for m in self.world.sent], [ME])
         self.assertTrue(self.world.texts()[0].startswith("Authorized chats (1):\n- 4242 Tester"))
+
+    def test_heavy_from_the_env_file(self) -> None:
+        self.world.instances[H] = make_instance(H, "heavy2x", 1.20, 44)
+        self.world.not_pool.add(H)
+        ssh = write_fake_ssh(self.root, HEALTH_OUTPUT)
+        self.write_env(HEAVY_ID=H, HEAVY_KEY=HEAVY_KEY, HEAVY_SSH_USER="root",
+                       BOT_HEAVY_URL=self.base + "/heavy", FOUNDRY_SSH_BIN=ssh)
+        self.launch()
+        self.wait(lambda: "bot online" in self.log_text(), "bot online")
+        self.assertIn(f"heavy instance: {H}", self.log_text())
+        self.world.push(ME, "/start heavy")
+        self.wait(lambda: any("Heavy: heavy2x (909) is live" in t for t in self.world.texts()),
+                  "heavy live")
+        self.assertIn("Idle watchdog: running", self.world.texts()[-1])
+        env = fb.read_env_file(self.root / ".env")
+        self.assertEqual((env["HEAVY_SSH_HOST"], env["HEAVY_SSH_PORT"]), ("198.51.100.44", "40044"))
+        self.assertEqual(env["VAST_ID"], A, "the pool's active member is unchanged")
+        self.assertEqual(self.world.puts, [(H, "running")])
+        self.assertNotIn(HEAVY_KEY, self.log_text())
 
     def test_no_token_exits_with_code_2(self) -> None:
         self.write_env(TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}")

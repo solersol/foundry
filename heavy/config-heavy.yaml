@@ -1,4 +1,4 @@
-# Foundry phase 2: LiteLLM snippet adding the "heavy" route.
+# Foundry heavy tier: LiteLLM snippet adding the "heavy" route.
 #
 # Not loaded on its own. To enable the route, copy the entry under
 # "model_list:" below into windows/config.yaml (inside its model_list, same
@@ -6,21 +6,29 @@
 # restart the proxy:
 #   Stop-ScheduledTask FoundryLiteLLM; Start-ScheduledTask FoundryLiteLLM
 #
-# 127.0.0.1:8010 is the local end of the second SSH tunnel, opened by
-# heavy/start-heavy.sh. HEAVY_KEY is read from .env by start-litellm.ps1.
+# 127.0.0.1:8000 is the local end of the heavy SSH tunnel (the
+# FoundryTunnelHeavy task, windows\tunnel-heavy.ps1). If you changed
+# HEAVY_LOCAL_PORT in .env, use that port here. HEAVY_KEY is read from .env
+# by start-litellm.ps1.
 #
-# While the heavy pod is stopped, requests for "heavy" fail fast with a
+# "openai/heavy" sends the model name "heavy" to the server. llama-server
+# ignores the name. If your server rejects it, put the name it expects after
+# "openai/" in YOUR copy in windows/config.yaml.
+#
+# If the model accepts images, add under the entry:
+#     model_info:
+#       supports_vision: true
+#
+# While the heavy instance is stopped, requests for "heavy" fail fast with a
 # connection error. There is deliberately no fallback to "brain": a silent
-# drop from the large model to the 27B one would be easy to miss. If you want
-# one anyway, add under litellm_settings.fallbacks in windows/config.yaml:
+# drop from the large model to the small one would be easy to miss. If you
+# want one anyway, add under litellm_settings.fallbacks in windows/config.yaml:
 #     - heavy: ["brain"]
 
 model_list:
-  - model_name: heavy            # large multimodal MoE on 4x H200 (text + images)
+  - model_name: heavy            # the large model on the 2x GPU instance
     litellm_params:
       model: openai/heavy
-      api_base: http://127.0.0.1:8010/v1
+      api_base: http://127.0.0.1:8000/v1
       api_key: os.environ/HEAVY_KEY
       timeout: 1200
-    model_info:
-      supports_vision: true
