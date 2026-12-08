@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foundry shared helpers. Sourced by pod/*.sh and heavy/*.sh.
+# Foundry shared helpers. Sourced by pod/*.sh.
 # Not meant to be executed directly.
 #
 # Kept compatible with bash 3.2+ (no associative arrays, no mapfile).

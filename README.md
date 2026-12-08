@@ -40,6 +40,7 @@ pod's own `127.0.0.1`, and are reached through an SSH tunnel.
 - [Daily usage](#daily-usage)
 - [Telegram bot (optional)](#telegram-bot-optional)
 - [Instance pool (optional)](#instance-pool-optional)
+- [Heavy tier (optional)](#heavy-tier-optional)
 - [Acceptance tests](#acceptance-tests)
 - [Troubleshooting](#troubleshooting)
 - [Repo layout](#repo-layout)
@@ -61,10 +62,10 @@ rented or downloaded unless you run the one script made for that
 | `VAST_SSH_IP`, `VAST_SSH_PORT` | `C:\foundry\.env` | from the instance's SSH button |
 | **Model files** | on the pod, see below | your own local files |
 | On-start script | the instance's settings in the Vast console | paste from deploy step 13 |
-| `VAST_ID`, `VAST_API_KEY` | `C:\foundry\.env` | optional for phase 1 (needed by the Telegram bot, the Vast CLI and phase 2) |
+| `VAST_ID`, `VAST_API_KEY` | `C:\foundry\.env` | optional for phase 1 (needed by the Telegram bot and the Vast CLI) |
 | Optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (one chat id, or several separated by commas) | `C:\foundry\.env` | only for the Telegram bot; see [telegram/README.md](telegram/README.md) |
 | Optional: `VAST_POOL`, and a model list `C:\foundry\models.txt` | `C:\foundry\.env`; the list is its own git-ignored file | only for the instance pool; see [docs/pool.md](docs/pool.md) |
-| Phase 2 only: `HEAVY_ID`, `HEAVY_KEY`, `${HEAVY_MODEL_DIR}`, the ~510 GB checkpoint | see [heavy/README.md](heavy/README.md) | when you rent the 4x H200 instance |
+| Heavy tier only: `HEAVY_ID`, `HEAVY_KEY`, and the model and start script on that instance | `C:\foundry\.env`; see [heavy/README.md](heavy/README.md) | when you use the 2x GPU instance |
 
 ### Provided assets (model files)
 
@@ -202,6 +203,7 @@ webhook, no open port), and obeys only the chats you list in
 | `/health` | the three model servers, as `pod/healthcheck.sh` reports them |
 | `/who`    | the chats that are allowed to use the bot |
 | `/help`   | the list above |
+| `/start heavy`, `/stop heavy`, `/health heavy` | the same for the heavy instance, when `HEAVY_ID` is set ([heavy/README.md](heavy/README.md)) |
 
 It also messages every listed chat whenever an instance changes between
 running and stopped by itself (for example when the idle watchdog stops
@@ -231,6 +233,23 @@ git-ignored model list), tests it, stops it, and prints the id to add to
 
 Everything, including the manual version of each step and the checklist for
 destroying an old member: [docs/pool.md](docs/pool.md).
+
+## Heavy tier (optional)
+
+One more Vast instance, with two GPUs and one large model, next to the A6000
+pool. It has its own pieces, so it can run at the same time as a pool
+member:
+
+- a third model name in the proxy, `heavy`, reached through its own tunnel
+  on `localhost:8000` (hidden task `FoundryTunnelHeavy`);
+- bot commands `/start heavy`, `/stop heavy` and `/health heavy`; `/status`
+  shows it under the pool;
+- its own idle watchdog on the instance, which stops it after 25 idle
+  minutes like the A6000 members.
+
+It is switched on by `HEAVY_ID` in `.env`. Setup, including installing the
+watchdog on the instance and what has and has not been tested:
+[heavy/README.md](heavy/README.md).
 
 ## Acceptance tests
 
@@ -399,11 +418,12 @@ foundry/
     healthcheck.sh          checks each /health, reports status
     fetch-models.sh         downloads the files named in YOUR model list (pool provisioning only)
   lib/
-    common.sh               shared helpers for pod/ and heavy/ scripts
+    common.sh               shared helpers for the pod/ scripts
   windows/                  runs on the Windows box
     install.ps1             venv, litellm[proxy], the scheduled tasks
     uninstall.ps1           removes the tasks, stops the processes
     tunnel.ps1              ssh -N -L 8001-8003, reconnecting forever
+    tunnel-heavy.ps1        the same loop for the heavy instance (port 8000)
     start-litellm.ps1       activates the venv, runs the LiteLLM proxy
     start-bot.ps1           runs the Telegram bot (optional)
     provision.ps1           adds a pool member: rent, set up, test, stop (asks first)
@@ -415,11 +435,12 @@ foundry/
     foundry_bot.py          the bot (long polling, one authorised chat, pool failover)
     requirements.txt        python-telegram-bot
     tests/                  mock Vast API + mock Telegram; no internet needed
-  heavy/                    PHASE 2 (built now, used later)
-    README.md               notes for the 4x H200 tier
-    start-heavy.sh          vast start + wait-for-healthy + second tunnel
-    stop-heavy.sh           vast stop + confirmation
+  heavy/                    optional: the heavy tier (2x GPU instance)
+    README.md               how it fits together, setup, daily use
+    heavy-watchdog.sh       idle auto-stop for the heavy instance (runs there)
+    install-watchdog.sh     installs it on the heavy instance (runs there)
     config-heavy.yaml       LiteLLM snippet adding the "heavy" route
+    tests/                  mock model server, Vast API and CLI
   tools/
     cline.md                exact provider settings
     roo.md                  exact settings + per-mode model mapping

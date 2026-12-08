@@ -32,7 +32,7 @@ model_list:
       api_base: http://127.0.0.1:8003/v1
       api_key: os.environ/POD_KEY
 
-  # Phase 2: to add the "heavy" model, paste the entry from
+  # Heavy tier: to add the "heavy" model, paste the entry from
   # heavy\config-heavy.yaml here (same indentation as the entries above).
 
 litellm_settings:

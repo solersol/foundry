@@ -11,6 +11,7 @@ stop the Vast instances behind it without opening the Vast console.
 | `/health` | Runs `pod/healthcheck.sh` on the active member over SSH and shows the three servers (brain, vision, fast), the watchdog and GPU memory. |
 | `/who`    | Lists the chats that are allowed to use the bot, so you can check who can control it. |
 | `/help`   | Lists the commands. |
+| `/start heavy`, `/stop heavy`, `/health heavy` | The same three for the heavy instance, when `HEAVY_ID` is set. See [The heavy instance](#the-heavy-instance). |
 
 Without being asked, it also (to every authorized chat, see
 [More than one person](#more-than-one-person)):
@@ -292,6 +293,50 @@ No pool member is running now. /start brings one up.
 was working on. A second `/start` while one is in progress starts nothing;
 the bot answers who started the one that is running.
 
+## The heavy instance
+
+With `HEAVY_ID` in `.env` the bot also controls the heavy tier, a separate
+instance with its own model and its own tunnel
+([heavy/README.md](../heavy/README.md)):
+
+| Command | What it does |
+|---------|--------------|
+| `/start heavy` | Starts it, writes its SSH address to `.env` for the heavy tunnel, waits for the model server, and reports when it answers, together with whether its idle watchdog is running. |
+| `/stop heavy` | Stops it and confirms. Cancels a `/start heavy` in progress. |
+| `/health heavy` | Whether its model server answers through the tunnel, and the watchdog's status line. |
+
+`/status` gets one more line for it, and a second one while it runs:
+
+```
+Heavy: heavy (34567890): running, $1.200/h
+Heavy server: ok
+```
+
+How it relates to the pool:
+
+- **It is not a pool member.** Plain `/start` and `/stop` never touch it,
+  and failover never reaches it, even if its id is typed into `VAST_POOL`
+  by mistake.
+- **It may run next to a pool member.** They serve different models. The
+  "two members are running at once" warning is about the pool only.
+- **It is never started twice.** A running instance is used as it is, a
+  start that is already under way is waited for, and a second
+  `/start heavy` is answered with
+  `Start of heavy already in progress, started by <name> (<chat id>).`
+- **`/stop` tells you when heavy is still up**, so "No pool member is
+  running now" cannot be read as "everything is off".
+- **Anything typed after a command that is not `heavy` does nothing.**
+  `/start heavyy` starts nothing; it does not fall back to the pool.
+- It is announced like the pool members when it starts or stops by itself,
+  and the daily cost line gets a "Heavy ran ..." part.
+- The bot rewrites two more lines of `.env` when heavy comes up:
+  `HEAVY_SSH_HOST` and `HEAVY_SSH_PORT`.
+
+If the "is live" message carries
+`WARNING: no idle watchdog is running on it`, the instance will not stop
+itself: stop it with `/stop heavy` when you are done, and install the
+watchdog (heavy/README.md, section 3).
+
 ## Daily cost line
 
 Off by default. To switch it on, add to `C:\foundry\.env` and restart the
@@ -341,6 +386,11 @@ All in `C:\foundry\.env` (see `.env.example`).
 | `BOT_POLL_INTERVAL`         | no     | seconds between checks of the pool, default `60` |
 | `BOT_START_TIMEOUT`         | no     | how long `/start` waits for one member to run before trying the next, default `300` seconds |
 | `BOT_SERVERS_TIMEOUT`       | no     | how long `/start` then waits for the model servers, default `900` seconds |
+| `HEAVY_ID`                  | no     | the heavy instance. Not set = no heavy commands. |
+| `HEAVY_SSH_HOST`, `HEAVY_SSH_PORT` | no | the heavy tunnel's target. **The bot rewrites these two lines** on `/start heavy`. |
+| `HEAVY_KEY`, `HEAVY_LOCAL_PORT` | no  | the heavy server's API key, and the local port of its tunnel (default `8000`) |
+| `HEAVY_START_TIMEOUT`       | no     | how long `/start heavy` waits for the instance to run, default `600` seconds |
+| `HEAVY_BOOT_TIMEOUT`        | no     | how long it then waits for the model server, default `1800` seconds |
 
 Apart from `VAST_POOL`, the bot reads `.env` when it starts. After changing
 a value: `Stop-ScheduledTask FoundryBot; Start-ScheduledTask FoundryBot`.

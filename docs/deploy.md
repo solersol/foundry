@@ -326,6 +326,14 @@ A stopped instance can become unstartable when someone else rents its GPU.
 To have spares on other hosts that `/start` fails over to, and to set them
 up with one command, follow [pool.md](pool.md).
 
+### 17. Optional: the heavy tier
+
+To use a second, larger instance (2 GPUs, one model, model name `heavy`)
+next to the pool, follow [heavy/README.md](../heavy/README.md). It adds the
+`HEAVY_*` lines to `C:\foundry\.env`, a hidden task `FoundryTunnelHeavy`
+through a re-run of `install.ps1`, and an idle watchdog that you install on
+that instance once.
+
 ---
 
 ## After an instance restart: has the SSH address changed?
